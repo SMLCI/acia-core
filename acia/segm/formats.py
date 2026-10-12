@@ -3,12 +3,15 @@
 import gzip
 import json
 import warnings
+from collections import defaultdict
 from pathlib import Path
 
 import numpy as np
+import tifffile
 from tifffile import imread
 
 from acia.base import Contour, ImageSequenceSource, Instance, Overlay
+from acia.segm.rasterize import frame_label_mask
 from acia.utils import largest_polygon, multi_mask_to_polygons
 
 
@@ -315,11 +318,86 @@ def load_ctc_segmentation(segmentation_path: Path) -> Overlay:
             poly = largest_polygon(poly)
             if poly is None:
                 continue
-            points = np.array(poly.exterior.coords.xy)
+            # (N, 2) as Contour expects -- `coords.xy` alone is (2, N)
+            points = np.array(poly.exterior.coords.xy).T
             overlay.add_contour(Contour(points, -1, frame_id, c_id, "cell"))
             c_id += 1
 
     return overlay
+
+
+def save_ctc_segmentation(
+    path: str | Path,
+    images: ImageSequenceSource,
+    overlay: Overlay,
+    prefix: str = "mask",
+) -> Path:
+    """Store a segmentation ``Overlay`` as Cell Tracking Challenge (CTC) masks.
+
+    Writes one ``{prefix}NNNN.tif`` 16-bit instance label mask per image frame
+    (``prefix="mask"`` is the CTC result layout, ``"man_seg"`` the ground-truth
+    one). Frames without detections get an all-zero mask, so the stack always
+    spans ``images.size_t`` and stays aligned with the movie. Read it back with
+    :func:`load_ctc_segmentation`.
+
+    Instances are numbered ``1..n`` per frame, as CTC segmentation requires
+    unique labels within a frame. ``cont.label`` is not used (it is usually a
+    class, e.g. ``"cell"``), and neither are contour ids (they are global and
+    can exceed 16 bit). Ids are therefore **not** preserved -- use
+    :func:`save_segmentation` for lossless persistence. To export a tracking
+    result with lineage, use :func:`acia.tracking.formats.save_tracking`.
+
+    Args:
+        path: output directory (created if missing).
+        images: the image sequence the segmentation belongs to -- used for the
+            mask size and the frame extent.
+        overlay: the segmentation to store.
+        prefix: mask file name prefix.
+
+    Returns:
+        The directory written.
+
+    Raises:
+        ValueError: if the overlay holds a frame beyond ``images.size_t``, or a
+            frame holds more instances than fit into 16 bit.
+    """
+    path = Path(path)
+
+    size_t = images.size_t
+    by_frame: dict[int, list] = defaultdict(list)
+    for cont in overlay:
+        by_frame[int(cont.frame)].append(cont)
+
+    if by_frame and max(by_frame) >= size_t:
+        raise ValueError(
+            f"Overlay holds frame {max(by_frame)} but the image sequence has only "
+            f"{size_t} frames -- overlay and images do not match."
+        )
+
+    max_label = np.iinfo(np.uint16).max
+    for frame, conts in by_frame.items():
+        if len(conts) > max_label:
+            raise ValueError(
+                f"Frame {frame} holds {len(conts)} instances; CTC masks are 16 bit "
+                f"and fit at most {max_label}."
+            )
+
+    height, width = next(iter(images)).raw.shape[:2]
+
+    path.mkdir(parents=True, exist_ok=True)
+    for t in range(size_t):
+        conts = by_frame.get(t, [])
+        # exact_polygons: the masks are a persisted record, so no 1 px dilation
+        mask = frame_label_mask(
+            conts,
+            height=height,
+            width=width,
+            labels=range(1, len(conts) + 1),
+            exact_polygons=True,
+        ).astype(np.uint16)
+        tifffile.imwrite(path / f"{prefix}{t:04d}.tif", mask, compression="zlib")
+
+    return path
 
 
 def read_ctc_segmentation_native(segmentation_path: Path) -> Overlay:

@@ -5,6 +5,7 @@ import warnings
 
 import cv2
 import numpy as np
+import pandas as pd
 import pytest
 
 from acia import ureg
@@ -14,6 +15,7 @@ from acia.base import (
     Contour,
     ImageSequenceSource,
     Instance,
+    Overlay,
     RegisteredSequenceSource,
 )
 from acia.registration import FrameTransform
@@ -322,6 +324,56 @@ class TestFragmentedInstance:
         empty = Instance(np.zeros((20, 20), dtype=np.int32), frame=0, label=1, id=3)
         with pytest.raises(ValueError, match="empty mask"):
             _ = empty.coordinates
+
+
+class TestOverlaySelectIds:
+    """`Overlay.select_ids()` -- sync an overlay with a filtered property table."""
+
+    @staticmethod
+    def _overlay(**time):
+        square = [[0, 0], [2, 0], [2, 2], [0, 2]]
+        contours = [
+            Contour(square, 1.0, frame=f, id=i) for f, i in ((0, 1), (1, 2), (1, 3))
+        ]
+        return Overlay(contours, frames=range(4), **time)
+
+    def test_keeps_only_selected_ids(self):
+        sub = self._overlay().select_ids([2, 3])
+
+        assert [c.id for c in sub] == [2, 3]
+        assert sub[3].frame == 1
+
+    def test_accepts_a_dataframe_index(self):
+        df = pd.DataFrame({"id": [1, 2, 3], "area": [1.0, 5.0, 9.0]}).set_index("id")
+
+        sub = self._overlay().select_ids(df[df["area"] > 2].index)
+
+        assert [c.id for c in sub] == [2, 3]
+
+    def test_frame_axis_is_preserved(self):
+        # frame 0 loses its only detection; frames 0..3 must stay
+        sub = self._overlay().select_ids([2])
+
+        assert list(sub.frames()) == [0, 1, 2, 3]
+        assert [len(ov) for ov in sub.timeIterator()] == [0, 1, 0, 0]
+
+    def test_time_model_is_carried(self):
+        sub = self._overlay(frame_interval=5 * ureg.minute).select_ids([2])
+
+        assert sub.timepoints is not None
+        assert sub.timepoints[3].to("minute").magnitude == pytest.approx(15)
+
+    def test_empty_selection_keeps_frames(self):
+        sub = self._overlay().select_ids([])
+
+        assert len(sub) == 0
+        assert list(sub.frames()) == [0, 1, 2, 3]
+
+    def test_warns_on_id_dtype_mismatch(self, caplog):
+        sub = self._overlay().select_ids(["1", "2"])
+
+        assert len(sub) == 0
+        assert "dtype" in caplog.text
 
 
 if __name__ == "__main__":
