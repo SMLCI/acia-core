@@ -16,6 +16,14 @@ as the work lands.
 
 ### Added
 
+**Syncing an overlay with a filtered table, and CTC segmentation export:**
+- `Overlay.select_ids(ids)` keeps only the contours whose id is in `ids`, e.g.
+  `overlay.select_ids(df[df.area > 50].index)`. The frame axis and time model are kept, so
+  exports stay aligned with the movie even when a frame loses all of its detections.
+- `acia.segm.formats.save_ctc_segmentation(path, images, overlay)` writes a plain segmentation
+  as Cell Tracking Challenge masks (one uint16 `maskNNNN.tif` per image frame, labels `1..n`
+  per frame). Before this, CTC export required a tracking result.
+
 **Recording a stage as it happens** (`acia.analysis.StageContext`) — the record is now
 written while the stage runs, and is visible in the notebook that produced it:
 - `StageContext.for_image(..., stage='Segment')` names the stage up front, which is what
@@ -379,6 +387,9 @@ warning-free under `-W`.
   to the slow path.
 
 ### Fixed
+
+- `load_ctc_segmentation` built contours with transposed `(2, N)` coordinates, so any
+  geometry access (`area`, `center`, ...) on them crashed.
 - Re-running a recorded stage left the manifest describing two runs as one. The new run
   inherited the previous one's recorded outputs, so until it collected its own the entry
   showed fresh parameters beside stale outputs — and a re-run that died half-way left

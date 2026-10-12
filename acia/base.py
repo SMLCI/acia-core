@@ -490,6 +490,50 @@ class Overlay:
         jointContours = self.contours + other.contours
         return Overlay(jointContours)
 
+    def select_ids(self, ids: Iterable) -> Overlay:
+        """Sub-overlay holding only the contours whose ``id`` is in ``ids``.
+
+        Typical use is syncing an overlay with a filtered property table, whose
+        index is the contour id: ``overlay.select_ids(df.index)``.
+
+        The frame axis is kept as it is -- frames whose detections were all
+        filtered away stay in ``frames()`` -- so mask stacks and videos rendered
+        from the result stay aligned with the image sequence. The time model is
+        carried over as well.
+
+        Contours are shared with this overlay, not copied: mutate a contour of
+        either and the other sees it. A tracking graph over this overlay is not
+        touched; restrict it separately (e.g. ``tracking_graph.subgraph(ids)``).
+
+        Ids are matched as-is, without dtype coercion. When ``ids`` and the
+        overlay are both non-empty but nothing matches, a warning is logged --
+        usually the ids changed type, e.g. ``"12"`` vs ``12`` after a CSV
+        round-trip.
+
+        Args:
+            ids: contour ids to keep (list, set, ``pd.Index``, ``pd.Series``, ...).
+
+        Returns:
+            Overlay: the filtered overlay.
+        """
+        keep = set(ids)
+        selected = [cont for cont in self.contours if cont.id in keep]
+
+        if keep and self.contours and not selected:
+            logging.warning(
+                "select_ids: none of the %d given ids matches a contour id -- "
+                "check the id dtype (given e.g. %r, overlay has e.g. %r)",
+                len(keep),
+                next(iter(keep)),
+                self.contours[0].id,
+            )
+
+        sub = Overlay(selected, frames=[int(f) for f in self.frames()])
+        # contours already carry their `time`, so copy the model, don't re-stamp
+        sub._timepoints = self._timepoints
+        sub._frame_interval = self._frame_interval
+        return sub
+
     def __len__(self):
         return len(self.contours)
 
