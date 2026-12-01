@@ -3,6 +3,7 @@
 import gzip
 import json
 import warnings
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
@@ -407,14 +408,15 @@ def read_ctc_segmentation_native(segmentation_path: Path) -> Overlay:
 
     segm_masks = [imread(segm_file) for segm_file in segm_mask_files]
 
-    return overlay_from_masks(segm_masks)  # type: ignore[arg-type]
+    return overlay_from_masks(segm_masks)
 
 
-def overlay_from_masks(segm_masks: np.ndarray) -> Overlay:
+def overlay_from_masks(segm_masks: np.ndarray | Sequence[np.ndarray]) -> Overlay:
     """Create a multi-frame overlay from an array of masks
 
     Args:
-        segm_masks (np.ndarray): mask array [T x H x W]
+        segm_masks (np.ndarray | Sequence[np.ndarray]): mask array [T x H x W], or
+            one [H x W] mask per frame (their dtypes may differ)
 
     Returns:
         Overlay: returns the multi-frame overly with cell instances
@@ -439,6 +441,9 @@ def overlay_from_masks(segm_masks: np.ndarray) -> Overlay:
 
         # for every label create an instance and add it to the contour
         for label in labels:
+            # a plain int: a numpy scalar of a narrow mask dtype (uint16) would
+            # overflow in label arithmetic downstream
+            label = int(label)
             bbox = boxes[label - 1] if label - 1 < len(boxes) else None
             instance = Instance(
                 mask=mask, frame=frame_id, label=label, id=uid, bbox=bbox

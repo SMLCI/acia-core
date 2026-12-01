@@ -1,6 +1,7 @@
 """flowpose-rt segmentation implementation"""
 
 import gc
+import itertools
 
 import numpy as np
 from tqdm.auto import tqdm
@@ -12,10 +13,27 @@ from acia.segm.formats import overlay_from_masks
 from . import SegmentationProcessor
 
 
-def _batch(iterable, n=1):
-    length = len(iterable)
-    for ndx in range(0, length, n):
-        yield iterable[ndx : min(ndx + n, length)]
+def _compact_mask(mask: np.ndarray) -> np.ndarray:
+    """A copy of one label mask, as uint16 if every label fits, else unchanged.
+
+    flowpose-rt labels are int32; a frame rarely has anywhere near 65535 cells,
+    so this halves what the overlay keeps alive. Always a copy, so that a frame
+    does not pin the whole batch it was segmented in.
+    """
+    if mask.size and (mask.max() > np.iinfo(np.uint16).max or mask.min() < 0):
+        return mask.copy()
+    return mask.astype(np.uint16)
+
+
+def _single_channel(raw_image: np.ndarray) -> np.ndarray:
+    """Reduce an HxWx1 image to HxW."""
+    if raw_image.ndim == 3:
+        if raw_image.shape[2] != 1:
+            raise ValueError(
+                f"FlowposeRTSegmenter only accepts a single channel image. Currently it is HxWxC: {raw_image.shape}"
+            )
+        return raw_image[..., 0]
+    return raw_image
 
 
 class FlowposeRTSegmenter(SegmentationProcessor):
@@ -90,36 +108,21 @@ class FlowposeRTSegmenter(SegmentationProcessor):
             pass
 
     def _segment(self, images: ImageSequenceSource) -> Overlay:
-        imgs = []
-        for image in images:
-            raw_image = image.raw
-
-            # Reduce HxWxC=1 image to HxW shape
-            if len(raw_image.shape) == 3:
-                if raw_image.shape[2] != 1:
-                    raise ValueError(
-                        f"FlowposeRTSegmenter only accepts a single channel image. Currently it is HxWxC: {raw_image.shape}"
-                    )
-
-                # make it a grayscale image
-                raw_image = raw_image[..., 0]
-
-            imgs.append(raw_image)
-
         # one vectorized net forward per batch (not per image) -- batch_size
         # trades progress granularity for throughput; a batch of 1 shows
-        # per-image progress but loses flowpose-rt's batched-forward speedup
-        all_masks = []
-        pbar = tqdm(total=len(imgs), desc="Batched flowpose-rt prediction...")
-        for image_batch in _batch(imgs, self.batch_size):
-            stack = np.stack(image_batch)
-            all_masks.append(self.model.segment(stack))
-            pbar.update(len(image_batch))
-            # encourage prompt reclamation of this batch's activation memory
-            # before the next batch starts, rather than only at end-of-call
-            gc.collect()
-
-        masks = np.concatenate(all_masks)
+        # per-image progress but loses flowpose-rt's batched-forward speedup.
+        # Frames are read batch by batch, and the masks are kept as a list of
+        # frames: stacking them would briefly need all of them twice.
+        masks: list[np.ndarray] = []
+        frames = iter(images)
+        with tqdm(total=len(images), desc="Batched flowpose-rt prediction...") as pbar:
+            while batch := list(itertools.islice(frames, self.batch_size)):
+                stack = np.stack([_single_channel(image.raw) for image in batch])
+                masks.extend(_compact_mask(m) for m in self.model.segment(stack))
+                pbar.update(len(batch))
+                # encourage prompt reclamation of this batch's activation memory
+                # before the next batch starts, rather than only at end-of-call
+                gc.collect()
 
         ov = overlay_from_masks(masks)
 

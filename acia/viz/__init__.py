@@ -28,7 +28,7 @@ from tqdm.auto import tqdm
 
 from acia import ureg
 from acia.base import BaseImage, ImageSequenceSource, Overlay
-from acia.segm.local import InMemorySequenceSource, LocalImage, THWCSequenceSource
+from acia.segm.local import InMemorySequenceSource, LocalImage
 
 # The fast rasterisation the mask renderers are built on lives in
 # acia.segm.rasterize, shared with the tracking processors, the CTC exporters
@@ -43,6 +43,7 @@ from .compose import ComposedSequenceSource as ComposedSequenceSource
 from .compose import annotate_sequence as annotate_sequence
 from .compose import compose_sequences as compose_sequences
 from .compose import label_sequence as label_sequence
+from .rendered import RenderedSequenceSource as RenderedSequenceSource
 from .utils import strfdelta
 
 # loda the deja vu sans default font
@@ -546,7 +547,7 @@ def render_tracking(
     image_source: ImageSequenceSource,
     overlay: Overlay,
     tracking_graph: nx.DiGraph,
-) -> ImageSequenceSource:
+) -> RenderedSequenceSource:
     """Render the tracking to an image source
 
     Args:
@@ -555,10 +556,8 @@ def render_tracking(
         tracking_graph (nx.DiGraph): the tracking graph where every cell detection is a node in the graph.
 
     Returns:
-        ImageSequenceSource: Rendered image source
+        RenderedSequenceSource: lazy TxHxWx3 sequence, frames drawn on access
     """
-
-    images = []
 
     # Centers are constant, but deriving one is expensive (a shapely centroid
     # for Contour, a full-frame mask pass for Instance) and the draw loop below
@@ -573,11 +572,7 @@ def render_tracking(
     division_color = (0, 0, 255)  # rgb: blue (frames are RGB here)
     marker_color = (203, 192, 255)
 
-    for image, frame_overlay in _iter_frames_with_overlay(
-        image_source, overlay, desc="Render cell tracking paths..."
-    ):
-        raw = image.raw
-
+    def draw_frame(raw: np.ndarray, contours: list) -> np.ndarray:
         if raw.ndim != 2 and (raw.ndim != 3 or raw.shape[2] not in (1, 3)):
             logging.warning(
                 "Your images are in the wrong shape! The shape of an image is %s but we need (height, width, 3)! This is likely to cause an error!",
@@ -588,7 +583,7 @@ def render_tracking(
 
         # Draw order is kept cell-by-cell (rather than batched per color) so
         # that overlapping tracks stack exactly as they did before.
-        for cont in frame_overlay:
+        for cont in contours:
             if cont.id not in tracking_graph.nodes:
                 continue
 
@@ -629,9 +624,9 @@ def render_tracking(
                         thickness=1,
                     )
 
-        images.append(np_image)
+        return np_image
 
-    return InMemorySequenceSource(images)
+    return RenderedSequenceSource(image_source, overlay, draw_frame)
 
 
 def render_video(
@@ -1165,7 +1160,7 @@ def render_segmentation_mask(
     default_color: tuple[int, int, int] = (120, 120, 120),
     contour_color: tuple[int, int, int] | None = None,
     contour_thickness: int = 1,
-) -> THWCSequenceSource:
+) -> RenderedSequenceSource:
     """Render cell segmentation masks, colored randomly (default) or from a table.
 
     Args:
@@ -1194,7 +1189,8 @@ def render_segmentation_mask(
         contour_thickness: outline width in pixels (grows into the cell).
 
     Returns:
-        THWCSequenceSource: TxHxWx3 sequence
+        RenderedSequenceSource: lazy TxHxWx3 sequence, frames drawn on access
+            (``.materialize()`` renders all of it into memory)
     """
     id_to_rgb = None
     if colors is not None:
@@ -1202,17 +1198,11 @@ def render_segmentation_mask(
             _as_id_value_dict(colors), palette, cmap, default_color
         )
 
-    return_images = []
-
-    for im, ov in _iter_frames_with_overlay(
-        source, overlay, desc="Render segmentation masks..."
-    ):
-        raw = im.raw
+    def draw_frame(raw: np.ndarray, contours: list) -> np.ndarray:
         height, width = raw.shape[:2]
         image = _to_uint8_rgb(raw)
 
-        conts = list(ov)
-        label_mask = _frame_label_mask(conts, height, width, enumerate_fallback=True)
+        label_mask = _frame_label_mask(contours, height, width, enumerate_fallback=True)
 
         if id_to_rgb is None:
             # random per-instance colors (original behaviour)
@@ -1220,19 +1210,18 @@ def render_segmentation_mask(
         else:
             # drive the color LUT from the table: each contour's rasterized label
             # -> the color looked up for that contour's id
-            labels = _contour_labels(conts, enumerate_fallback=True)
+            labels = _contour_labels(contours, enumerate_fallback=True)
             lut = np.zeros((int(label_mask.max()) + 1, 3), dtype=np.uint8)
-            for cont, lbl in zip(conts, labels, strict=False):
+            for cont, lbl in zip(contours, labels, strict=False):
                 lut[lbl] = id_to_rgb.get(cont.id, default_color)
             colored_mask = colorize_instance_mask(label_mask, color_lut=lut)
 
         blended = _blend_overlay(image, colored_mask, label_mask, alpha)
-        return_images.append(
-            _draw_label_contours(blended, label_mask, contour_color, contour_thickness)
+        return _draw_label_contours(
+            blended, label_mask, contour_color, contour_thickness
         )
 
-    # return the new time-lapse
-    return THWCSequenceSource(np.stack(return_images, axis=0))
+    return RenderedSequenceSource(source, overlay, draw_frame)
 
 
 def _as_id_value_dict(values) -> dict:
@@ -1311,7 +1300,7 @@ def render_tracking_mask(
     *,
     contour_color: tuple[int, int, int] | None = None,
     contour_thickness: int = 1,
-) -> THWCSequenceSource:
+) -> RenderedSequenceSource:
     """Render tracking and use the label colors for the masks
 
     Args:
@@ -1325,10 +1314,9 @@ def render_tracking_mask(
         contour_thickness: outline width in pixels (grows into the cell).
 
     Returns:
-        THWCSequenceSource: TxHxWx3 sequence
+        RenderedSequenceSource: lazy TxHxWx3 sequence, frames drawn on access
+            (``.materialize()`` renders all of it into memory)
     """
-    return_images = []
-
     # generate color LUT (persistent for labels). Only the label range matters
     # here, so take the max directly instead of sorting every label.
     rng = np.random.default_rng(seed)
@@ -1336,14 +1324,9 @@ def render_tracking_mask(
     color_lut = rng.integers(0, 256, size=(max_label + 1, 3), dtype=np.uint8)
     color_lut[0] = (0, 0, 0)
 
-    for im, ov in _iter_frames_with_overlay(
-        source, overlay, desc="Render tracking mask..."
-    ):
-        raw = im.raw
+    def draw_frame(raw: np.ndarray, contours: list) -> np.ndarray:
         h, w = raw.shape[:2]
         image = _to_uint8_rgb(raw)
-
-        contours = list(ov)
 
         # single-pass rasterization of the whole frame (see _frame_label_mask)
         label_mask = _frame_label_mask(contours, h, w)
@@ -1366,12 +1349,11 @@ def render_tracking_mask(
         colored_mask = colorize_instance_mask(label_mask, color_lut=color_lut)
 
         blended = _blend_overlay(image, colored_mask, label_mask, alpha)
-        return_images.append(
-            _draw_label_contours(blended, label_mask, contour_color, contour_thickness)
+        return _draw_label_contours(
+            blended, label_mask, contour_color, contour_thickness
         )
 
-    # return the new time-lapse
-    return THWCSequenceSource(np.stack(return_images, axis=0))
+    return RenderedSequenceSource(source, overlay, draw_frame)
 
 
 ###########################################
