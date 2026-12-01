@@ -722,7 +722,7 @@ def _export_position(
     interpolation instead of two, which is sharper, and without the full-frame
     warp, which on a large frame is most of the per-frame cost.
     """
-    from acia.base import warp_rotated_crop
+    from acia.base import presence_mask, warp_rotated_crop
     from acia.segm.local import THWCSequenceSource
 
     # None when nothing is being corrected: then a spec needs no mapping.
@@ -783,7 +783,9 @@ def _export_position(
                     on_written(
                         group[0],
                         size_t,
-                        _channels_acquired(raw_source, size_t, channel_names),
+                        _channels_acquired(
+                            presence_mask(raw_source, size_t), channel_names
+                        ),
                     )
                     bar.update(size_t)
                     continue
@@ -813,11 +815,16 @@ def _export_position(
 
                 # after the pass, so a reader that notes channel presence as
                 # it reads (CZI) answers this without touching the file again
-                acquired = _channels_acquired(raw_source, size_t, channel_names)
+                mask = presence_mask(raw_source, size_t)
+                acquired = _channels_acquired(mask, channel_names)
                 for i, target in enumerate(group):
                     _write_roi(
                         THWCSequenceSource(
-                            buffers[i], timepoints=timepoints, pixel_size=pixel_size
+                            buffers[i],
+                            timepoints=timepoints,
+                            pixel_size=pixel_size,
+                            channel_names=channel_names,
+                            channels_acquired=mask,
                         ),
                         target,
                         ome=ome,
@@ -901,32 +908,25 @@ def _usable_channel_names(channel_names, n_channels: int):
     return names
 
 
-def _channels_acquired(source, size_t: int, channel_names) -> list[dict] | None:
+def _channels_acquired(mask, channel_names) -> list[dict] | None:
     """Per channel imaged at only some frames: the frames that hold real data.
 
-    ``None`` when every channel has data at every frame (the usual case). A
-    channel imaged only every Nth frame is zero-filled at the others (see
+    ``mask`` is :func:`acia.base.presence_mask`'s ``(T, C)`` answer. ``None``
+    when every channel has data at every frame (the usual case). A channel
+    imaged only every Nth frame is zero-filled at the others (see
     :meth:`~acia.segm.czi_source.CZISequenceSource.get_frame`); this record is
     how an analysis tells those zeros apart from a real measurement.
     """
-    from acia.base import channels_present
-
-    if getattr(source, "channels_present", None) is None:
-        return None  # a source that cannot be sparse: skip the per-frame walk
-    n = int(source.size_c)
-    frames: list[list[int]] = [[] for _ in range(n)]
-    for t in range(size_t):
-        for c, present in enumerate(channels_present(source, t)):
-            if present and c < n:
-                frames[c].append(t)
+    if mask is None:
+        return None  # a source that cannot be sparse
     sparse = [
         {
             "channel": c,
             "name": channel_names[c] if channel_names else None,
-            "frames": frames[c],
+            "frames": np.flatnonzero(mask[:, c]).tolist(),
         }
-        for c in range(n)
-        if len(frames[c]) < size_t
+        for c in range(mask.shape[1])
+        if not mask[:, c].all()
     ]
     return sparse or None
 

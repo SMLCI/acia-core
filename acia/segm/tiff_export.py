@@ -12,10 +12,13 @@ primary output, not a materialized TIFF.
 
 from __future__ import annotations
 
+import json
 import os
 
 import numpy as np
 import tifffile
+
+from acia.segm.tiff_metadata import ACIA_CHANNEL_TAG
 
 
 def save_tiff_stack(
@@ -47,11 +50,17 @@ def save_tiff_stack(
         compression: Optional codec name/level forwarded to ``tifffile``
             (e.g. ``"zlib"``, ``"lzw"``); ``None`` (default) writes
             uncompressed, matching prior behavior.
-        channel_names: Optional per-channel names to embed (OME
-            ``Channel/Name``); ignored when ``ome=False``. Crops don't carry
-            channel metadata themselves, so callers pass this through
-            explicitly (e.g. from a selection manifest's baked-in
-            ``source["channels"]``).
+        channel_names: Optional per-channel names to embed. Defaults to the
+            source's own ``channel_names`` when it has them for every channel.
+            Written as OME ``Channel/Name`` (``ome=True``) and, in every mode,
+            into acia's channel record (see below).
+
+    Besides the names, the channel record (a private TIFF tag, see
+    :data:`~acia.segm.tiff_metadata.ACIA_CHANNEL_TAG`) lists the frames at which
+    a channel was actually imaged, for every channel the source reports as
+    missing at some frame (:func:`acia.base.channels_present`). Those frames
+    hold a zero fill; :class:`~acia.segm.local.LocalSequenceSource` reads the
+    record back so an analysis can tell the fill from a measurement.
 
     Returns:
         The written path.
@@ -66,6 +75,8 @@ def save_tiff_stack(
         raise ValueError("Cannot export an empty source (size_t == 0).")
 
     resolution, resunit, ij_meta = _calibration_tags(source)
+    if channel_names is None:
+        channel_names = getattr(source, "channel_names", None)
 
     # Peek frame 0 to fix the per-frame shape/axes without holding the whole stack.
     first = _prepare_frame(source.get_frame(0).raw, dtype)
@@ -75,6 +86,11 @@ def save_tiff_stack(
         axes = "TCYX"
     shape = (n, *first.shape)
     est_bytes = n * first.nbytes
+    n_channels = 1 if first.ndim == 2 else int(first.shape[0])
+    if channel_names is not None and len(channel_names) != n_channels:
+        channel_names = None  # a wrong name is worse than none
+    record = _channel_record(source, n, channel_names)
+    extratags = [] if record is None else [(ACIA_CHANNEL_TAG, "s", 0, record, True)]
 
     def _check(frame, i):
         if frame.shape != first.shape:
@@ -116,8 +132,33 @@ def save_tiff_stack(
             resolution=resolution,
             resolutionunit=resunit,
             compression=compression,
+            extratags=extratags,
         )
     return path
+
+
+def _channel_record(source, n: int, channel_names) -> str | None:
+    """JSON for :data:`ACIA_CHANNEL_TAG`, or ``None`` when there is nothing to say."""
+    from acia.base import presence_mask
+
+    mask = presence_mask(source)
+    acquired = {}
+    if mask is not None:
+        mask = mask[:n]
+        acquired = {
+            str(c): np.flatnonzero(mask[:, c]).tolist()
+            for c in range(mask.shape[1])
+            if not mask[:, c].all()
+        }
+    if not channel_names and not acquired:
+        return None
+    return json.dumps(
+        {
+            "version": 1,
+            "channel_names": list(channel_names) if channel_names else None,
+            "channels_acquired": acquired,
+        }
+    )
 
 
 def _prepare_frame(raw: np.ndarray, dtype) -> np.ndarray:

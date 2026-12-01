@@ -992,12 +992,17 @@ def _to_uint8_rgb(image: np.ndarray) -> np.ndarray:
     with cv2, which mutates in place, so it must never alias the source data.
 
     Args:
-        image (np.ndarray): frame in HxW, HxWx1 or HxWx3 layout (uint8/uint16/float).
+        image (np.ndarray): frame in HxW or HxWxC layout (uint8/uint16/float).
+            A frame with a channel count other than 1 or 3 (e.g. phase +
+            fluorescence) is shown by its first channel; pass ``source.to_rgb()``
+            to pick another channel or a color composite.
 
     Returns:
         np.ndarray: HxWx3 uint8 copy of the frame.
     """
     im = image
+    if im.ndim == 3 and im.shape[2] not in (1, 3):
+        im = im[:, :, 0]
 
     # Convert image to uint8 if necessary
     if im.dtype == np.uint16:

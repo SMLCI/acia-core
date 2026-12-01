@@ -10,8 +10,9 @@ simply omitted, never fabricated (same discipline as the writer side).
 
 from __future__ import annotations
 
+import json
 import os
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 import fsspec
 import numpy as np
@@ -67,6 +68,77 @@ def read_tiff_calibration(
             if cal is not None:
                 return cal
     return _NO_CALIBRATION
+
+
+#: Private TIFF tag (65000-65535 is the reusable private range) holding acia's
+#: per-file channel record as JSON: channel names and, for a channel imaged at
+#: only some frames, the frames it was imaged at. Written on the first page by
+#: :func:`acia.segm.tiff_export.save_tiff_stack`; other readers ignore it.
+ACIA_CHANNEL_TAG = 65421
+
+
+@dataclass(frozen=True)
+class TiffChannels:
+    """Channel metadata read back from a TIFF."""
+
+    names: list[str] | None = None
+    #: channel index -> frames it was imaged at, for sparse channels only
+    acquired: dict[int, frozenset[int]] = field(default_factory=dict)
+
+
+def read_tiff_channels(
+    path: str | os.PathLike, storage_options: dict | None = None
+) -> TiffChannels:
+    """Read channel names and sparse-channel frames from a TIFF's metadata.
+
+    Names come from the OME ``Pixels/Channel/@Name`` entries when the file has
+    them, else from acia's channel record (:data:`ACIA_CHANNEL_TAG`, the only
+    place an ImageJ hyperstack can keep them). Which frames a channel was imaged
+    at comes from that record alone. Headers only -- no pixel read; anything
+    missing or unreadable is ``None``/empty, never guessed.
+    """
+    path = os.fspath(path)
+    opts = resolve_storage_options(path, storage_options)
+    with fsspec.open(path, mode="rb", **opts) as f, tifffile.TiffFile(f) as tf:
+        record = _read_channel_record(tf)
+        names = _read_ome_channel_names(tf) if tf.is_ome else None
+    if names is None:
+        names = record.get("channel_names")
+    acquired = {
+        int(c): frozenset(int(t) for t in frames)
+        for c, frames in (record.get("channels_acquired") or {}).items()
+    }
+    return TiffChannels(names=list(names) if names else None, acquired=acquired)
+
+
+def _read_channel_record(tf) -> dict:
+    try:
+        tag = tf.pages[0].tags.get(ACIA_CHANNEL_TAG)
+        if tag is None:
+            return {}
+        value = tag.value
+        if isinstance(value, bytes):
+            value = value.decode("utf-8")
+        record = json.loads(value)
+        return record if isinstance(record, dict) else {}
+    except Exception:  # noqa: BLE001 - a broken record is no record
+        return {}
+
+
+def _read_ome_channel_names(tf) -> list[str] | None:
+    try:
+        pixels = _first(tifffile.xml2dict(tf.ome_metadata)["OME"]["Image"])["Pixels"]
+    except Exception:  # noqa: BLE001 - unparsable/unexpected OME-XML shape
+        return None
+    channels = pixels.get("Channel")
+    if channels is None:
+        return None
+    if isinstance(channels, dict):
+        channels = [channels]
+    names = [ch.get("Name") for ch in channels]
+    if not names or any(name is None for name in names):
+        return None  # a partial list would put names on the wrong channels
+    return [str(name) for name in names]
 
 
 def _to_quantity(value, unit: str | None):

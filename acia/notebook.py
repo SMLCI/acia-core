@@ -320,27 +320,10 @@ class JupyterVisualizationMixin:
 
 
 def _resolve_channel(channel: int | str, names: list[str]) -> int:
-    """A display channel given as index or name -> its 0-based index.
+    """The dashboard's display channel -> index (see :func:`acia.base.resolve_channel`)."""
+    from acia.base import resolve_channel
 
-    A name is matched case-insensitively against ``names`` (the file's channel
-    names). An index is checked against the number of channels.
-
-    Raises:
-        ValueError: on an unknown name or an out-of-range index -- the message
-            lists the channels there are.
-    """
-    n = max(1, len(names))
-    listing = ", ".join(f"{i}: {name!r}" for i, name in enumerate(names)) or "0"
-    if isinstance(channel, str):
-        wanted = channel.strip().casefold()
-        for i, name in enumerate(names):
-            if str(name).casefold() == wanted:
-                return i
-        raise ValueError(f"no channel named {channel!r}; the file has {listing}.")
-    index = int(channel)
-    if not 0 <= index < n:
-        raise ValueError(f"channel {index} out of range; the file has {listing}.")
-    return index
+    return resolve_channel(channel, names)
 
 
 def _encode_frame_png(source, frame: int = 0, channel: int | None = None):

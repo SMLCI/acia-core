@@ -20,7 +20,11 @@ from acia.base import (
 )
 from acia.config import resolve_storage_options
 from acia.notebook import JupyterVisualizationMixin
-from acia.segm.tiff_metadata import read_tiff_calibration
+from acia.segm.tiff_metadata import (
+    TiffChannels,
+    read_tiff_calibration,
+    read_tiff_channels,
+)
 
 
 def list_sequence_sources(
@@ -216,7 +220,17 @@ class THWCSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         frame_interval=None,
         timepoints=None,
         pixel_size=None,
+        channel_names=None,
+        channels_acquired=None,
     ):
+        """
+        Args:
+            image_stack: the ``(T, H, W, C)`` stack.
+            channel_names: optional name per channel (ignored if the count is off).
+            channels_acquired: optional ``(T, C)`` bool array, False where a
+                channel was not imaged at that frame (its plane is then a zero
+                fill, not a measurement). ``None``: every channel everywhere.
+        """
         self.image_stack = image_stack
         self._init_calibration(frame_interval, timepoints, pixel_size)
 
@@ -224,6 +238,25 @@ class THWCSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
             raise ValueError(
                 f"Please make sure to have TxHxWxC image stack. Currently it is: {self.image_stack.shape}"
             )
+        t, _, _, c = self.image_stack.shape
+        names = list(channel_names) if channel_names else None
+        self.channel_names = names if names and len(names) == c else None
+        if channels_acquired is not None:
+            channels_acquired = np.asarray(channels_acquired, dtype=bool)
+            if channels_acquired.shape != (t, c):
+                raise ValueError(
+                    f"channels_acquired has shape {channels_acquired.shape}; "
+                    f"the stack needs ({t}, {c})"
+                )
+            if channels_acquired.all():
+                channels_acquired = None
+        self.channels_acquired = channels_acquired
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """False for a channel whose plane at ``frame`` is a fill, not data."""
+        if self.channels_acquired is None:
+            return [True] * self.size_c
+        return [bool(v) for v in self.channels_acquired[self._resolve_t_index(frame)]]
 
     def get_frame(self, frame: int) -> BaseImage:
         assert frame < len(self.image_stack)
@@ -287,8 +320,19 @@ class THWCSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
             THWCSequenceSource: sequence with the single channel
         """
 
-        # select channel but make it TxHxWxC immediately
-        return THWCSequenceSource(self.image_stack[..., c][..., None])
+        # select channel but make it TxHxWxC immediately; keep the calibration,
+        # the channel's name and where it was acquired
+        return THWCSequenceSource(
+            self.image_stack[..., c][..., None],
+            timepoints=self.timepoints,
+            pixel_size=self.pixel_size,
+            channel_names=[self.channel_names[c]] if self.channel_names else None,
+            channels_acquired=(
+                None
+                if self.channels_acquired is None
+                else self.channels_acquired[:, [c]]
+            ),
+        )
 
     # to_rgb() is inherited from ImageSequenceSource (acia/base.py) -- see
     # RGBSequenceSource. The previous bespoke quantile-clip implementation
@@ -471,6 +515,36 @@ class LocalSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
     @property
     def num_channels(self) -> int:
         return int(self.get_frame(0).num_channels)
+
+    @property
+    def size_c(self) -> int:
+        raw = self.get_frame(0).raw
+        return int(raw.shape[-1]) if raw.ndim == 3 else 1
+
+    def _channel_info(self) -> TiffChannels:
+        if getattr(self, "_channels", None) is None:
+            self._channels = read_tiff_channels(self.filename, self.storage_options)
+        channels: TiffChannels = self._channels
+        return channels
+
+    @property
+    def channel_names(self) -> list[str] | None:
+        """Names from the file's OME ``Channel`` entries or acia's channel record."""
+        return self._channel_info().names
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """False where the file records a channel as not imaged at ``frame``.
+
+        Read from the channel record :func:`~acia.segm.tiff_export.save_tiff_stack`
+        writes; a TIFF without one has every channel at every frame.
+        """
+        frame = self._resolve_t_index(frame)
+        acquired = self._channel_info().acquired
+        present = [True] * self.size_c
+        for c, frames in (acquired or {}).items():
+            if c < len(present):
+                present[c] = frame in frames
+        return present
 
     def slice(self, start, end):
         """Return a view over frames [start:end).

@@ -1069,7 +1069,11 @@ class ImageSequenceSource(Iterable[BaseImage], Sized):
             arr[i] = frame
 
         return THWCSequenceSource(
-            arr, timepoints=self.timepoints, pixel_size=self.pixel_size
+            arr,
+            timepoints=self.timepoints,
+            pixel_size=self.pixel_size,
+            channel_names=getattr(self, "channel_names", None),
+            channels_acquired=presence_mask(self),
         )
 
 
@@ -1132,6 +1136,15 @@ class RotatedCropSpec:
         )
 
 
+def _channel_count(source) -> int:
+    """``source.size_c``, or frame 0's channel count for a source without it."""
+    try:
+        return int(source.size_c)
+    except NotImplementedError:
+        raw = np.asarray(source.get_frame(0).raw)
+        return int(raw.shape[-1]) if raw.ndim == 3 else 1
+
+
 def channels_present(source, frame: int) -> list[bool]:
     """Which of ``source``'s channels were actually acquired at ``frame``.
 
@@ -1144,7 +1157,120 @@ def channels_present(source, frame: int) -> list[bool]:
     getter = getattr(source, "channels_present", None)
     if callable(getter):
         return [bool(v) for v in getter(frame)]
-    return [True] * int(source.size_c)
+    return [True] * _channel_count(source)
+
+
+def presence_mask(source, size_t: int | None = None) -> np.ndarray | None:
+    """``(T, C)`` bool: which channel was acquired at which frame.
+
+    ``None`` for a source that cannot be sparse (no ``channels_present``), so the
+    per-frame walk is skipped where it could only ever answer "all of them".
+    ``size_t`` limits the walk to the first frames (default: all of them).
+    """
+    if not callable(getattr(source, "channels_present", None)):
+        return None
+    n_c = _channel_count(source)
+    n_t = int(source.size_t) if size_t is None else int(size_t)
+    mask = np.ones((n_t, n_c), dtype=bool)
+    for t in range(mask.shape[0]):
+        present = channels_present(source, t)
+        mask[t, : len(present)] = present[:n_c]
+    return mask
+
+
+def source_channel_names(source) -> list[str]:
+    """The channel names ``source`` carries, else ``ch0``, ``ch1``, ...
+
+    Names that do not match the channel count are ignored: a wrong name is worse
+    than a generic one.
+    """
+    n = _channel_count(source)
+    names = getattr(source, "channel_names", None)
+    if names and len(names) == n:
+        return unique_channel_names(names)
+    return [f"ch{i}" for i in range(n)]
+
+
+def unique_channel_names(names) -> list[str]:
+    """``names`` with repeats told apart: ``EGFP``, ``EGFP_2``, ``EGFP_3``.
+
+    Two channels sharing a name should not happen -- it usually means a
+    mislabelled channel setup -- and left alone it makes them indistinguishable
+    (one table column would overwrite the other). So a repeat is renamed by its
+    occurrence and a warning says so. Matching is case-insensitive, like
+    :func:`resolve_channel`.
+    """
+    out: list[str] = []
+    seen: dict[str, int] = {}
+    taken = {str(name).casefold() for name in names}
+    renamed = []
+    for i, name in enumerate(str(n) for n in names):
+        key = name.casefold()
+        if key not in seen:
+            seen[key] = 1
+            out.append(name)
+            continue
+        seen[key] += 1
+        new = f"{name}_{seen[key]}"
+        while new.casefold() in taken:  # never collide with a real name
+            seen[key] += 1
+            new = f"{name}_{seen[key]}"
+        taken.add(new.casefold())
+        out.append(new)
+        renamed.append(f"channel {i} {name!r} -> {new!r}")
+    if renamed:
+        warnings.warn(
+            "several channels share a name, which should not happen -- check the "
+            f"acquisition's channel setup. Renamed: {'; '.join(renamed)}.",
+            stacklevel=2,
+        )
+    return out
+
+
+def resolve_channel(channel: int | str, names: list[str]) -> int:
+    """A channel given as 0-based index or as name -> its index.
+
+    A name is matched case-insensitively against ``names`` (e.g.
+    :func:`source_channel_names`). An index is checked against their count.
+
+    Raises:
+        ValueError: on an unknown name or an out-of-range index -- the message
+            lists the channels there are.
+    """
+    n = max(1, len(names))
+    listing = ", ".join(f"{i}: {name!r}" for i, name in enumerate(names)) or "0"
+    if isinstance(channel, str):
+        wanted = channel.strip().casefold()
+        for i, name in enumerate(names):
+            if str(name).casefold() == wanted:
+                return i
+        raise ValueError(f"no channel named {channel!r}; the channels are {listing}.")
+    index = int(channel)
+    if not 0 <= index < n:
+        raise ValueError(f"channel {index} out of range; the channels are {listing}.")
+    return index
+
+
+def channel_index(source, channel: int | str) -> int:
+    """:func:`resolve_channel` against ``source``'s own channel names."""
+    return resolve_channel(channel, source_channel_names(source))
+
+
+def acquired_channels(source, *, exclude=()) -> list[int]:
+    """Indices of the channels acquired at least once, minus ``exclude``.
+
+    ``exclude`` takes indices or names (e.g. the segmentation channel). A channel
+    the source lists but never imaged -- e.g. a CZI channel that this position
+    skipped -- is left out, so an analysis reports only channels with data.
+    """
+    names = source_channel_names(source)
+    items = exclude if isinstance(exclude, list | tuple | set) else [exclude]
+    skip = {resolve_channel(item, names) for item in items}
+    mask = presence_mask(source)
+    ever: list[bool] = (
+        [True] * len(names) if mask is None else np.any(mask, axis=0).tolist()
+    )
+    return [c for c in range(len(names)) if ever[c] and c not in skip]
 
 
 def warp_rotated_crop(raw: np.ndarray, spec: RotatedCropSpec) -> np.ndarray:
@@ -1245,6 +1371,14 @@ class RotatedCropSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
     @property
     def num_channels(self) -> int:
         return int(self.parent.num_channels)
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """The parent's :func:`channels_present` (a crop drops no channel)."""
+        return channels_present(self.parent, self._resolve_t_index(frame))
+
+    @property
+    def channel_names(self) -> list[str]:
+        return source_channel_names(self.parent)
 
     @property
     def timepoints(self):
@@ -1438,6 +1572,10 @@ class RegisteredSequenceSource(ImageSequenceSource):
     def channels_present(self, frame: int) -> list[bool]:
         """The parent's :func:`channels_present` (a correction drops no channel)."""
         return channels_present(self.parent, self._resolve_t_index(frame))
+
+    @property
+    def channel_names(self) -> list[str]:
+        return source_channel_names(self.parent)
 
     @property
     def size_t(self) -> int:
@@ -1642,6 +1780,14 @@ class SlicedSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
                 bool(v) for v in np.atleast_1d(np.asarray(present)[self.spatial[2]])
             ]
         return present
+
+    @property
+    def channel_names(self) -> list[str]:
+        """The parent's names, picked through a channel key if there is one."""
+        names = source_channel_names(self.parent)
+        if len(self.spatial) > 2:
+            return [str(v) for v in np.atleast_1d(np.asarray(names)[self.spatial[2]])]
+        return names
 
     @property
     def size_t(self) -> int:

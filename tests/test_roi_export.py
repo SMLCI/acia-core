@@ -956,6 +956,14 @@ class TestMultiChannelExport(_Case):
             self._record()["channels_acquired"],
             [{"channel": 1, "name": None, "frames": [0, 2]}],
         )
+        # ... and the TIFF itself carries it, so the analysis can tell the fill
+        from acia.segm.open import open_sequence
+
+        roi = open_sequence(written[0]).position(0)
+        self.assertEqual(
+            [roi.channels_present(t)[1] for t in range(self.num_t)],
+            [t % 2 == 0 for t in range(self.num_t)],
+        )
 
     def test_five_channels_without_presence_info(self):
         with self.assertWarns(UserWarning):

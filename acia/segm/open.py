@@ -27,6 +27,7 @@ from dataclasses import dataclass
 
 import numpy as np
 
+from acia.base import unique_channel_names
 from acia.notebook import normalize_to_uint8
 
 # filename suffix -> internal format key
@@ -329,11 +330,18 @@ class SequenceFile:
             c = int(frame0.shape[2]) if frame0.ndim == 3 else 1
             sizes = {"T": int(probe.size_t), "Y": h, "X": w, "C": c}
             num_positions = 1 if self.format == "tiff" else len(self._folders()[0])
+            # names the file records (OME Channel/@Name, acia's channel record)
+            names = list(getattr(probe, "channel_names", None) or [])
+            channels = (
+                unique_channel_names(names)
+                if len(names) == c
+                else [f"ch{i}" for i in range(c)]
+            )
             return SequenceMetadata(
                 sizes=sizes,
                 pixel_size=probe.pixel_size,
                 frame_interval=_scalar_frame_interval(probe),
-                channels=[f"ch{i}" for i in range(c)],
+                channels=channels,
                 dtype=str(frame0.dtype),
                 num_positions=num_positions,
                 num_timepoints=int(probe.size_t),
@@ -347,6 +355,7 @@ class SequenceFile:
         channels = list(getattr(probe, "channel_names", []) or [])
         if not channels:
             channels = [f"ch{i}" for i in range(int(probe.size_c))]
+        channels = unique_channel_names(channels)
         return SequenceMetadata(
             sizes=sizes,
             pixel_size=probe.pixel_size,

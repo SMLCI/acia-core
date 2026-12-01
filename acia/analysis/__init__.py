@@ -774,12 +774,25 @@ class PositionEx(PropertyExtractor):
 
 
 class FluorescenceEx(PropertyExtractor):
-    """Extracting fluorescence properties from image sequence and RoI detections"""
+    """Extracting fluorescence properties from image sequence and RoI detections.
+
+    One column per channel. A channel the source reports as not imaged at a
+    frame (:func:`acia.base.channels_present` -- e.g. fluorescence taken every
+    Nth frame, zero-filled in between) gets ``NaN`` there instead of a fake
+    measurement of the fill.
+
+    Args:
+        channels: channel indices or names to measure. ``None`` (default):
+            every channel the source has data for
+            (:func:`acia.base.acquired_channels`).
+        channel_names: column name per channel. ``None`` (default): the
+            source's own channel names (``ch0``, ``ch1``, ... if it has none).
+    """
 
     def __init__(
         self,
-        channels,
-        channel_names,
+        channels=None,
+        channel_names=None,
         summarize_operator=np.median,
         input_unit: UnitLike = "1",
         output_unit: UnitLike | None = "",
@@ -792,9 +805,25 @@ class FluorescenceEx(PropertyExtractor):
         self.summarize_operator = summarize_operator
         self.parallel = parallel
 
-        assert len(self.channels) == len(self.channel_names), (
-            "Number of channels and number of channel names must comply"
-        )
+        if channels is not None and channel_names is not None:
+            assert len(self.channels) == len(self.channel_names), (
+                "Number of channels and number of channel names must comply"
+            )
+
+    def resolve(self, images: ImageSequenceSource) -> tuple[list[int], list[str]]:
+        """The channel indices and column names this extractor measures on ``images``."""
+        from acia.base import acquired_channels, resolve_channel, source_channel_names
+
+        names = source_channel_names(images)
+        if self.channels is None:
+            channels = acquired_channels(images)
+        else:
+            channels = [resolve_channel(ch, names) for ch in self.channels]
+        if self.channel_names is not None:
+            columns = list(self.channel_names)
+        else:
+            columns = [names[c] for c in channels]
+        return channels, columns
 
     @staticmethod
     def extract_fluorescence(
@@ -803,6 +832,7 @@ class FluorescenceEx(PropertyExtractor):
         channels: list[int],
         channel_names: list[str],
         summarize_operator,
+        present: list[bool] | None = None,
     ):
         """Extract fluorescence information based on an overlay(segmentation) and corresponding image.
 
@@ -812,6 +842,8 @@ class FluorescenceEx(PropertyExtractor):
             channels (List[int]): list of channels (image channels) we want to investigate
             channel_names (List[str]): list of names for the channel results
             summarize_operator (_type_): summarizing operator, e.g. np.media, to compress all fluorescence values to a single one
+            present (List[bool], optional): per image channel, whether it was
+                acquired in this frame; a channel that was not gets ``NaN``.
 
         Returns:
             pd.DataFrame: pandas data frame containing columns of channel_names and the rows represent the extracted fluorescence
@@ -819,7 +851,13 @@ class FluorescenceEx(PropertyExtractor):
 
         # hoisted out of the contour loop: get_channel() was being re-run once
         # per cell per channel, decoding the same frame thousands of times
-        raw_images = [image.get_channel(channel) for channel in channels]
+        raw_images = [
+            None
+            if present is not None and not present[channel]
+            # not imaged at this frame: the plane is a fill, not a measurement
+            else image.get_channel(channel)
+            for channel in channels
+        ]
 
         data = []
 
@@ -831,6 +869,9 @@ class FluorescenceEx(PropertyExtractor):
                 # .compressed() built three frame-sized temporaries per cell per
                 # channel; contour_pixels returns the same values in the same
                 # order at O(cell) cost.
+                if raw_image is None:
+                    local_data[channel_names[ch_id]] = np.nan
+                    continue
                 values = contour_pixels(cont, raw_image)
 
                 local_data[channel_names[ch_id]] = summarize_operator(values)
@@ -843,14 +884,19 @@ class FluorescenceEx(PropertyExtractor):
             "Please make sure that the frames in your overlay fit to the frames in your image source"
         )
 
+        from acia.base import channels_present
+
+        channels, columns = self.resolve(images)
+
         def iterator(timeIterator):
             for i, overlay in enumerate(timeIterator):
                 yield (
                     overlay,
                     images.get_frame(i),
-                    self.channels,
-                    self.channel_names,
+                    channels,
+                    columns,
                     self.summarize_operator,
+                    channels_present(images, i),
                 )
 
         result: list[pd.DataFrame] = []
@@ -881,9 +927,7 @@ class FluorescenceEx(PropertyExtractor):
         # concatenate all results
         combined_result = reduce(lambda a, b: pd.concat([a, b]), result)
 
-        return combined_result, {
-            self.channel_names[i]: self.output_unit for i in range(len(self.channels))
-        }
+        return combined_result, {name: self.output_unit for name in columns}
 
 
 def default_execution_naming(source) -> str:
