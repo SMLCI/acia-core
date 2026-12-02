@@ -74,7 +74,7 @@ META_COLUMNS = ("tracklet", "frame", "time")
 def cell_fluorescence(
     tracked_overlay: Overlay,
     source: ImageSequenceSource,
-    channels: Sequence[int],
+    channels: Sequence[int | str] | None = None,
     channel_names: Sequence[str] | None = None,
     *,
     summarize_operator: Callable[[np.ndarray], float] = np.median,
@@ -90,8 +90,11 @@ def cell_fluorescence(
         tracked_overlay: the tracking result's overlay; each contour's
             ``label`` is its tracklet.
         source: the time-calibrated image sequence the overlay was made on.
-        channels: channel indices to measure.
-        channel_names: one column name per channel (default ``ch<i>``).
+        channels: channel names (``["GFP"]``, matched case-insensitively) or
+            0-based indices to measure. ``None``: every channel the source has
+            data for (:func:`acia.base.acquired_channels`).
+        channel_names: one column name per channel (default: the source's own
+            channel names, ``ch0``, ``ch1``, ... if it has none).
         summarize_operator: per-cell summary of the pixel values (default
             median, robust against bright specks).
         background: background subtraction method. Only ``None`` (no
@@ -107,7 +110,7 @@ def cell_fluorescence(
         method used.
 
     Raises:
-        ValueError: the source has no time calibration.
+        ValueError: the source has no time calibration, or an unknown channel.
         NotImplementedError: a ``background`` method is requested.
     """
     from acia.analysis import FluorescenceEx
@@ -120,16 +123,16 @@ def cell_fluorescence(
     timepoints = source.timepoints
     if timepoints is None:
         raise ValueError("cell_fluorescence needs a time-calibrated source")
-    channels = [int(c) for c in channels]
-    if not channels:
+    if channels is not None and not len(channels):
         raise ValueError("give at least one channel to measure")
-    names = (
-        list(channel_names)
-        if channel_names is not None
-        else [f"ch{c}" for c in channels]
-    )
-    if len(names) != len(channels):
+    if (
+        channels is not None
+        and channel_names is not None
+        and len(channel_names) != len(channels)
+    ):
         raise ValueError("channel_names must have one name per channel")
+    # the same channel resolution as FluorescenceEx (names, acquired channels)
+    channels, names = FluorescenceEx(channels, channel_names).resolve(source)
     t = np.asarray(timepoints.magnitude, dtype=float)
 
     by_frame: dict[int, list] = {}
@@ -144,17 +147,10 @@ def cell_fluorescence(
             f"{len(t)} timepoints -- overlay and source do not belong together"
         )
     for frame in sorted(by_frame):
-        try:
-            present = channels_present(source, frame)
-        except NotImplementedError:
-            # the source does not know its channel count: every channel is imaged
-            present = [True] * (max(channels) + 1)
-        missing = [c for c in channels if c >= len(present)]
-        if missing:
-            raise ValueError(
-                f"channel(s) {missing} out of range: the source has {len(present)}"
-            )
-        measured = [i for i, c in enumerate(channels) if present[c]]
+        present = channels_present(source, frame)
+        measured = [
+            i for i, c in enumerate(channels) if c >= len(present) or present[c]
+        ]
         if not measured:
             continue
         conts = by_frame[frame]

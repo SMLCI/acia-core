@@ -93,7 +93,9 @@ def test_frame_without_any_requested_channel_is_dropped():
 
 
 class NoChannelCount(THWCSequenceSource):
-    """A source that cannot tell how many channels it has."""
+    """A source that cannot tell how many channels it has, nor which were imaged."""
+
+    channels_present = None  # type: ignore[assignment]
 
     @property
     def size_c(self):
@@ -103,6 +105,18 @@ class NoChannelCount(THWCSequenceSource):
 def test_source_without_channel_count_measures_every_frame():
     fl = _measured(NoChannelCount)
     assert len(fl) == 6 and fl["rfp"].notna().all()
+
+
+def test_channels_by_name_and_default_to_every_acquired_channel():
+    stack = np.zeros((2, 16, 16, 2), dtype=np.uint16)
+    stack[..., 1] = 70
+    source = THWCSequenceSource(stack, frame_interval=Q_(5, "minute"))
+    ov = Overlay([_square(2, 2, 8, f, f + 1, 7) for f in range(2)])
+    by_name = cell_fluorescence(ov, source, ["CH1"])  # case-insensitive
+    assert by_name.attrs["channels"] == ["ch1"] and (by_name["ch1"] == 70).all()
+    assert cell_fluorescence(ov, source).attrs["channels"] == ["ch0", "ch1"]
+    with pytest.raises(ValueError, match="no channel named"):
+        cell_fluorescence(ov, source, ["GFP"])
 
 
 def test_out_of_range_channel_raises():
