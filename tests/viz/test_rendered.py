@@ -12,6 +12,7 @@ from acia.viz import (
     render_segmentation_mask,
     render_tracking,
     render_tracking_mask,
+    render_tracks,
 )
 
 
@@ -44,8 +45,15 @@ def _lineage(source, overlay):
     return render_tracking(source, overlay, graph)
 
 
+def _tails(source, overlay):
+    graph = nx.DiGraph()
+    graph.add_nodes_from(c.id for c in overlay)
+    nx.add_path(graph, [c.id for c in overlay])
+    return render_tracks(source, overlay, graph)
+
+
 RENDERERS = pytest.mark.parametrize(
-    "render", [render_segmentation_mask, render_tracking_mask, _lineage]
+    "render", [render_segmentation_mask, render_tracking_mask, _lineage, _tails]
 )
 
 

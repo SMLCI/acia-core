@@ -77,6 +77,7 @@ Tracking
    acia.tracking.formats
    acia.tracking.utils
    acia.tracking.output
+   acia.tracking.tracks_table
    acia.tracking.processor.trackastra
    acia.tracking.processor.ultrack
    acia.tracking.processor.laptrack
@@ -106,7 +107,9 @@ Visualization
 
    acia.viz
    acia.viz.compose
+   acia.viz.tracks
    acia.viz.utils
+   acia.napari
    acia.segm.output
 
 Preprocessing and curation

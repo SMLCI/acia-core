@@ -105,6 +105,10 @@ widget = ["anywidget>=0.9"]
 # The PyPI wheels bundle an FFmpeg without NVENC; for GPU encoding build it
 # against an NVENC-enabled FFmpeg (`pip install --no-binary av av`).
 video = ["av>=14"]
+# acia.napari: open a tracking in napari (2D, or a 3D space-time volume).
+# napari is a desktop (Qt) app, so this is for local use, not Colab;
+# napari-animation records camera fly-throughs of the 3D view.
+napari = ["napari[all]>=0.5", "napari-animation"]
 
 # --- segmentation backends -------------------------------------------------
 # One extra per backend so a backend installs with a single declarative command

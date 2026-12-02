@@ -121,6 +121,19 @@ around it:
 
 ### Added
 
+**napari-style track tails in acia videos, and a bridge to napari's 2D and 3D space-time views:**
+- `acia.viz.render_tracks` draws each cell's recent path as a fading tail (napari's `tail_length`
+  / `head_length`), one color per cell cycle, with the daughters' tracks joined to the
+  mother's at a division. With `tracklet_graph` and the default colors, a tail has the color
+  `render_tracking_mask` gives that cell, so the two chain into one video.
+- `acia.tracking.tracks_table` flattens a tracking into napari's `[track_id, t, y, x]` table,
+  plus the lineage `graph` and per-row `generation`. It needs no napari install.
+- `acia.napari.view_tracking` (new `napari` extra) opens the movie, labels and tracks in napari.
+  `mode="spacetime"` stacks the frames into a volume with time as its depth axis, so each
+  lineage becomes a 3D curve that forks at every division; scrubbing time grows it.
+  `to_napari_tracks` returns the `add_tracks` arguments for your own napari session.
+- `RenderedSequenceSource(..., pass_frame=True)` hands the frame index to the draw function.
+
 **Cross-run plots: choose, order and colour the conditions; see them over time, one at a
 time** (`acia.analysis.results`):
 - `distribution` and `dynamics` take `order=` (which groups, in which order -- a subset

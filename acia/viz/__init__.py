@@ -44,6 +44,8 @@ from .compose import annotate_sequence as annotate_sequence
 from .compose import compose_sequences as compose_sequences
 from .compose import label_sequence as label_sequence
 from .rendered import RenderedSequenceSource as RenderedSequenceSource
+from .tracks import render_tracks as render_tracks
+from .tracks import track_colors as track_colors
 from .utils import strfdelta
 
 # loda the deja vu sans default font
