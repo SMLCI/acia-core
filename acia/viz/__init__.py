@@ -629,57 +629,195 @@ def render_tracking(
     return RenderedSequenceSource(image_source, overlay, draw_frame)
 
 
+#: Codecs tried, in order, when ``render_video(codec=None)`` encodes with PyAV.
+#: H.264 rather than HEVC/AV1 because every browser plays it (the inline
+#: notebook preview); the GPU encoder first, then the CPU one.
+_AUTO_CODECS = ("h264_nvenc", "libx264")
+
+#: Per-codec encoder options for the PyAV path. The NVENC entry asks for
+#: constant quality (``cq``) instead of NVENC's default fixed bitrate, which
+#: is far too low for large microscopy frames and visibly blocky.
+_PYAV_CODEC_OPTIONS: dict[str, dict[str, str]] = {
+    "h264_nvenc": {"preset": "p4", "rc": "vbr", "cq": "23", "b": "0"},
+    "hevc_nvenc": {"preset": "p4", "rc": "vbr", "cq": "25", "b": "0"},
+    "av1_nvenc": {"preset": "p4", "rc": "vbr", "cq": "30", "b": "0"},
+    "libx264": {"preset": "veryfast", "crf": "23"},
+}
+
+
+def _video_frame(image: np.ndarray) -> np.ndarray:
+    """Normalize one frame to contiguous ``(H, W, 3)`` uint8 RGB."""
+    if image.ndim == 2:
+        image = np.stack((image,) * 3, axis=-1)
+    if image.ndim != 3 or image.shape[2] != 3:
+        logging.warning(
+            "Your images are in the wrong shape! The shape of an image is %s but we need (height, width, 3)! This is likely to cause an error!",
+            image.shape,
+        )
+    if image.dtype != np.uint8:
+        # same conversion imageio's ffmpeg writer applies in append_data
+        from imageio.core.util import image_as_uint
+
+        image = image_as_uint(image, bitdepth=8)
+    return np.ascontiguousarray(image)
+
+
+def _open_pyav_stream(filename, codec, width, height, framerate, pixelformat):
+    """Open an output container + video stream; raise if the encoder can't start.
+
+    The codec context is opened eagerly so that an encoder which is present but
+    unusable here (NVENC without a GPU, a frame larger than the hardware limit,
+    no free encoder session) fails *now*, while the caller can still fall back,
+    instead of on the first frame.
+    """
+    import av
+
+    container = av.open(filename, mode="w", options={"movflags": "+faststart"})
+    try:
+        stream = container.add_stream(codec, rate=framerate)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = pixelformat
+        stream.options = dict(_PYAV_CODEC_OPTIONS.get(codec, {}))
+        stream.codec_context.open()
+    except Exception:
+        container.close()
+        raise
+    return container, stream
+
+
+def _render_video_pyav(
+    image_source, filename, framerate, codec, pixelformat, macro_block_size
+) -> str:
+    """Encode with PyAV (in-process libav*, no ffmpeg subprocess or pipe).
+
+    Returns the codec that was actually used.
+    """
+    import av
+
+    frames = iter(tqdm(image_source, desc="Encoding video..."))
+    try:
+        first = _video_frame(next(frames).raw)
+    except StopIteration:
+        raise ValueError("render_video: the image source has no frames") from None
+
+    height, width = first.shape[:2]
+    # Pad (never stretch) up to a multiple of macro_block_size: yuv420p needs
+    # even dimensions, and black edge pixels are less misleading than resampled
+    # data in a scientific video.
+    mbs = max(1, int(macro_block_size))
+    pad_h, pad_w = (-height) % mbs, (-width) % mbs
+
+    def padded(image: np.ndarray) -> np.ndarray:
+        if pad_h or pad_w:
+            image = np.pad(image, ((0, pad_h), (0, pad_w), (0, 0)))
+        return image
+
+    candidates = [codec] if codec else list(_AUTO_CODECS)
+    available = av.codecs_available
+    errors = []
+    for candidate in candidates:
+        if candidate not in available:
+            errors.append(f"{candidate}: not in this PyAV/FFmpeg build")
+            continue
+        try:
+            container, stream = _open_pyav_stream(
+                filename, candidate, width + pad_w, height + pad_h, framerate, pixelformat
+            )
+            break
+        except Exception as exc:  # noqa: BLE001 -- any failure means "try the next one"
+            errors.append(f"{candidate}: {exc}")
+    else:
+        raise RuntimeError("render_video: no usable encoder -- " + "; ".join(errors))
+
+    if errors:
+        logging.info("render_video: using %s (skipped %s)", candidate, "; ".join(errors))
+
+    with container:
+        for image in (first, *(_video_frame(im.raw) for im in frames)):
+            frame = av.VideoFrame.from_ndarray(padded(image), format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():  # flush
+            container.mux(packet)
+    return candidate
+
+
 def render_video(
     image_source: ImageSequenceSource,
     filename: str,
     framerate: int = 10,
-    codec: str = "libx264",
+    codec: str | None = None,
     pixelformat: str = "yuv420p",
     macro_block_size: int = 2,
     ffmpeg_params: list[str] | None = None,
+    backend: str = "auto",
 ) -> None:
     """Render video
+
+    Two encoding backends:
+
+    * **PyAV** (``pip install acia[video]``) encodes in-process through libav*.
+      With ``codec=None`` it uses the GPU encoder (``h264_nvenc``) when the
+      installed FFmpeg has it and it actually opens here, else ``libx264``.
+      Note the PyAV *wheels* on PyPI bundle an FFmpeg without NVENC; build
+      PyAV from source (``pip install --no-binary av av``) against an
+      NVENC-enabled FFmpeg to get the GPU path.
+    * **imageio** pipes raw frames into an ``ffmpeg`` subprocess (the previous
+      behavior, and the fallback when PyAV is not installed).
 
     Args:
         image_source (ImageSequenceSource): sequence of images
         filename (str): video filename
         framerate (int): framerate of the video
-        codec (str): the codec for video encoding
+        codec (str | None): the codec for video encoding. ``None`` picks
+            automatically (see above; ``libx264`` on the imageio backend).
         pixelformat (str): output pixel format. "yuv420p" is required by most
             browsers/players (e.g. Firefox rejects other chroma subsampling).
         macro_block_size (int): frame dimensions are padded up to a multiple of
             this value. imageio's own default of 16 stretches typical
             (already-even) frame sizes noticeably; 2 is the minimum yuv420p
-            allows and avoids that visible distortion.
+            allows and avoids that visible distortion. (The PyAV backend pads
+            with black instead of stretching.)
         ffmpeg_params (list[str] | None): extra output ffmpeg arguments, applied
             in addition to "-movflags +faststart" (which moves the moov atom to
             the front of the file so it plays back in browsers instead of
-            failing to load).
+            failing to load). These are ffmpeg *command-line* arguments, so
+            passing them selects the imageio backend.
+        backend (str): ``"auto"`` (PyAV if installed and no ``ffmpeg_params``,
+            else imageio), ``"pyav"`` or ``"imageio"``.
     """
+    if backend not in ("auto", "pyav", "imageio"):
+        raise ValueError(f"backend must be 'auto', 'pyav' or 'imageio', got {backend!r}")
+
+    use_pyav = backend == "pyav"
+    if backend == "auto" and ffmpeg_params is None:
+        try:
+            import av  # noqa: F401
+
+            use_pyav = True
+        except ImportError:
+            pass
+
+    if use_pyav:
+        if ffmpeg_params is not None:
+            raise ValueError("ffmpeg_params needs the imageio backend (backend='imageio')")
+        _render_video_pyav(
+            image_source, filename, framerate, codec, pixelformat, macro_block_size
+        )
+        return
 
     with iio.get_writer(
         filename,
         fps=framerate,
-        codec=codec,
+        codec=codec or "libx264",
         pixelformat=pixelformat,
         macro_block_size=macro_block_size,
         output_params=["-movflags", "+faststart"],
         ffmpeg_params=ffmpeg_params,
     ) as writer:
         for im in tqdm(image_source, desc="Encoding video..."):
-            image = im.raw
-
-            if len(image.shape) == 2:
-                # convert to grayscale if needed
-                image = np.stack((image,) * 3, axis=-1)
-
-            if len(image.shape) != 3 or image.shape[2] != 3:
-                logging.warning(
-                    "Your images are in the wrong shape! The shape of an image is %s but we need (height, width, 3)! This is likely to cause an error!",
-                    image.shape,
-                )
-
-            writer.append_data(image)  # type: ignore[attr-defined]
+            writer.append_data(_video_frame(im.raw))  # type: ignore[attr-defined]
 
 
 def render_scalebar(
