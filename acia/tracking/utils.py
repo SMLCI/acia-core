@@ -1,6 +1,7 @@
 """Utilities for tracking"""
 
 import logging
+import warnings
 from itertools import product
 
 import networkx as nx
@@ -334,3 +335,176 @@ def compute_trace(lineage: nx.DiGraph) -> dict:
 
     # return all traces
     return traces
+
+
+#: what happens to a cell that is not kept but whose mother is drawn
+SIBLING_MODES = ("stub", "hide", "collapse")
+
+
+def _subtree_size(graph: nx.DiGraph, node) -> int:
+    return 1 + len(nx.descendants(graph, node))
+
+
+def prune_lineage(
+    tracklet_graph: nx.DiGraph,
+    keep,
+    *,
+    ancestors: bool = True,
+    descendants: bool | int = False,
+    siblings: str = "stub",
+    time_window: tuple[float, float] | None = None,
+    timepoints=None,
+    time_unit: str = "h",
+) -> nx.DiGraph:
+    """Shrink a tracklet graph to the cells of interest, for a compact figure.
+
+    Typical use: find interesting cells interactively (``explorer.selected``),
+    then draw only them -- with their ancestry, a few generations of offspring
+    and the divisions along the way -- as a paper figure. The ids can always be
+    typed by hand instead, which is what makes the figure reproducible.
+
+    At every division on a kept path -- one daughter drawn, the other not --
+    ``siblings`` decides how the other daughter is shown:
+
+    * ``"stub"`` (default) -- its own cell cycle, drawn faded, nothing below it,
+      so every division stays visible;
+    * ``"hide"`` -- left out (the mother's line then shows no division);
+    * ``"collapse"`` -- its whole hidden subtree becomes one ``+n cells`` marker
+      at its birth.
+
+    Nothing is drawn below a kept cell (or below the last descendant
+    generation) unless ``descendants`` asks for it: those divisions are not on
+    a kept path.
+
+    Args:
+        tracklet_graph: nodes = tracklet labels with ``start_frame``/``end_frame``;
+            edges = mother -> daughter.
+        keep: the cells of interest, in order (their order sets the selection
+            colours A, B, C, ...).
+        ancestors: include the line from each kept cell back to its founder.
+        descendants: ``False``/``0`` none, an ``int`` number of generations, or
+            ``True`` all.
+        siblings: ``"stub"``, ``"hide"`` or ``"collapse"`` (see above).
+        time_window: ``(start, end)`` in ``time_unit``; cells are clipped to it
+            and cells entirely outside are dropped. Needs ``timepoints``.
+        timepoints: time of every frame -- ``source.timepoints`` (a pint array)
+            or plain numbers in ``time_unit``.
+        time_unit: unit of ``time_window`` (and of plain ``timepoints``).
+
+    Returns:
+        A new graph in the same convention (every plot accepts it), with node
+        attribute ``role`` = ``"kept"``, ``"ancestor"``, ``"descendant"``,
+        ``"stub"`` or ``"collapsed"`` (plus ``n_hidden``, the cells it stands for
+        inside the time window), ``slot`` on kept cells,
+        and the arguments in ``graph.graph["pruned"]``.
+
+    Raises:
+        KeyError: a kept cell is not in the graph.
+        ValueError: unknown ``siblings`` mode, or a time window without timepoints.
+    """
+    if siblings not in SIBLING_MODES:
+        raise ValueError(f"siblings must be one of {SIBLING_MODES}; got {siblings!r}")
+    keep = list(keep)
+    missing = [k for k in keep if k not in tracklet_graph]
+    if missing:
+        raise KeyError(f"cells not in the lineage: {missing}")
+    g = tracklet_graph
+
+    role: dict = {}
+    slot: dict = {}
+    for i, k in enumerate(keep):
+        role[k] = "kept"
+        slot.setdefault(k, i)
+    if ancestors:
+        for k in keep:
+            n = k
+            while True:
+                preds = list(g.predecessors(n))
+                if not preds:
+                    break
+                n = preds[0]
+                role.setdefault(n, "ancestor")
+    if descendants:
+        depth_limit = None if descendants is True else int(descendants)
+        for k in keep:
+            frontier, depth = [k], 0
+            while frontier and (depth_limit is None or depth < depth_limit):
+                frontier = [c for n in frontier for c in g.successors(n)]
+                for c in frontier:
+                    role.setdefault(c, "descendant")
+                depth += 1
+
+    core = set(role)
+    if siblings != "hide":
+        for m in list(core):
+            kids = list(g.successors(m))
+            if not any(c in core for c in kids):
+                continue  # not a division on a kept path
+            for c in kids:
+                if c not in core:
+                    role[c] = "stub" if siblings == "stub" else "collapsed"
+
+    out = nx.DiGraph()
+    for n, r in role.items():
+        attrs = dict(g.nodes[n])
+        attrs["role"] = r
+        if n in slot:
+            attrs["slot"] = slot[n]
+        if r == "collapsed":
+            attrs["n_hidden"] = _subtree_size(g, n)
+            attrs["end_frame"] = attrs.get("start_frame")
+        out.add_node(n, **attrs)
+    for m, d in g.edges:
+        if m in out and d in out and out.nodes[m]["role"] not in ("stub", "collapsed"):
+            out.add_edge(m, d)
+
+    if time_window is not None:
+        if timepoints is None:
+            raise ValueError(
+                "time_window needs the frames' timepoints (e.g. source.timepoints)"
+            )
+        if hasattr(timepoints, "to") and hasattr(timepoints, "magnitude"):
+            t = np.asarray(timepoints.to(time_unit).magnitude, dtype=float)
+        else:
+            t = np.asarray(timepoints, dtype=float)
+        lo, hi = time_window
+        inside = np.flatnonzero((t >= lo) & (t <= hi))
+        if not len(inside):
+            raise ValueError(f"no frame lies inside the time window {time_window}")
+        f0, f1 = int(inside[0]), int(inside[-1])
+        for n in list(out.nodes):
+            a = out.nodes[n]
+            s, e = a.get("start_frame"), a.get("end_frame")
+            if s is None or e is None:
+                continue
+            if e < f0 or s > f1:
+                out.remove_node(n)
+                continue
+            a["start_frame"], a["end_frame"] = max(s, f0), min(e, f1)
+        for n in out.nodes:
+            if out.nodes[n]["role"] == "collapsed":
+                # count only the hidden cells that live inside the window
+                hidden = [n, *nx.descendants(g, n)]
+                out.nodes[n]["n_hidden"] = sum(
+                    1
+                    for h in hidden
+                    if g.nodes[h].get("start_frame", f0) <= f1
+                    and g.nodes[h].get("end_frame", f1) >= f0
+                )
+        lost = [n for n in keep if n not in out]
+        if lost:
+            warnings.warn(
+                f"cells {lost} lie outside the time window {list(time_window)} and are "
+                "not shown",
+                stacklevel=2,
+            )
+
+    out.graph["pruned"] = {
+        "keep": keep,
+        "ancestors": ancestors,
+        "descendants": descendants,
+        "siblings": siblings,
+        "time_window": list(time_window) if time_window is not None else None,
+        "time_unit": time_unit,
+    }
+    return out

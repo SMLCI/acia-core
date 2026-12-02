@@ -2559,6 +2559,208 @@ export default { render };
 """
 
 
+# FluorescenceExplorer: every figure is built in Python (the same Plotly twins
+# as acia.analysis.fluorescence_interactive), so the numbers on screen are the
+# numbers of the paper figure. The browser only draws them and reports clicks
+# and toggles back through the synced traits; Python then rebuilds the figures.
+_FLUORESCENCE_EXPLORER_ESM = r"""
+// FluorescenceExplorer render() -- draws the four Plotly figures from the
+// fig_* traits; lineage clicks toggle `selected`; controls write `mode`,
+// `individual`, `kind` and `style_options`.
+function loadPlotly(code, version) {
+  // plotly.js is shipped inline (works offline / in Colab). Evaluate it with
+  // our own module object so a page-level AMD loader (classic Jupyter's
+  // require.js) cannot swallow it. Cached per version for the page.
+  const cache = (window.__aciaPlotly = window.__aciaPlotly || {});
+  if (cache[version]) return cache[version];
+  const module = { exports: {} };
+  new Function("module", "exports", "define", code)(module, module.exports, undefined);
+  const Plotly = module.exports.newPlot ? module.exports : window.Plotly;
+  if (!Plotly || !Plotly.newPlot) {
+    throw new Error("FluorescenceExplorer: the bundled plotly.js did not load");
+  }
+  cache[version] = Plotly;
+  return Plotly;
+}
+
+const FIGURES = [
+  ["lineage", "fig_lineage"],
+  ["traces", "fig_traces"],
+  ["classes", "fig_classes"],
+  ["distribution", "fig_distribution"],
+];
+const STYLE_SWITCHES = [
+  ["bar", "condition bar"], ["labels", "labels"], ["durations", "durations"],
+  ["boundaries", "boundaries"], ["tint", "tint"], ["events", "events"],
+  ["event_lines", "event lines"],
+];
+
+function render({ model, el }) {
+  el.innerHTML = "";
+  const Plotly = loadPlotly(model.get("plotly_js"), model.get("plotly_version"));
+
+  const wrap = document.createElement("div");
+  wrap.className = "acia-fl";
+  wrap.style.font = "12px -apple-system, system-ui, sans-serif";
+  wrap.style.color = "#33373d";
+  el.appendChild(wrap);
+
+  function node(tag, parent, text, css) {
+    const n = document.createElement(tag);
+    if (text !== undefined) n.textContent = text;
+    if (css) n.style.cssText = css;
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+
+  // --- selection bar: mode, individual cells, chips ------------------------
+  const bar = node("div", wrap, undefined,
+    "display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:4px 0 6px");
+  const modeBox = node("span", bar, undefined, "display:inline-flex");
+  const modeButtons = {};
+  for (const m of ["ancestors", "descendants"]) {
+    const b = node("button", modeBox, m,
+      "font:inherit;padding:2px 8px;border:1px solid #c3c6cb;background:#fff;cursor:pointer");
+    b.dataset.mode = m;
+    b.onclick = () => { model.set("mode", m); model.save_changes(); };
+    modeButtons[m] = b;
+  }
+  const indLabel = node("label", bar, undefined, "display:inline-flex;gap:4px;align-items:center");
+  const individual = node("input", indLabel);
+  individual.type = "checkbox";
+  individual.dataset.role = "individual";
+  node("span", indLabel, "individual cells");
+  individual.onchange = () => { model.set("individual", individual.checked); model.save_changes(); };
+  const chips = node("span", bar, undefined, "display:inline-flex;flex-wrap:wrap;gap:4px");
+  const clear = node("button", bar, "clear",
+    "font:inherit;padding:2px 8px;border:1px solid #c3c6cb;background:#fff;cursor:pointer");
+  clear.dataset.role = "clear";
+  clear.onclick = () => { model.set("selected", []); model.save_changes(); };
+  const hint = node("span", bar, "click a cell in the lineage to select it", "color:#8a8f98");
+
+  // --- the four figures ----------------------------------------------------
+  const divs = {};
+  for (const [name] of FIGURES) {
+    if (name === "distribution") {
+      const row = node("div", wrap, undefined, "margin:6px 0 0");
+      node("span", row, "distribution: ");
+      const kind = node("select", row);
+      kind.dataset.role = "kind";
+      for (const k of ["violin", "box", "both"]) node("option", kind, k).value = k;
+      kind.onchange = () => { model.set("kind", kind.value); model.save_changes(); };
+      divs.kindSelect = kind;
+    }
+    divs[name] = node("div", wrap);
+    divs[name].dataset.view = name;
+  }
+  const config = { displaylogo: false, responsive: true };
+
+  function draw(name, trait) {
+    const fig = model.get(trait) || {};
+    Plotly.react(divs[name], fig.data || [], fig.layout || {}, config);
+  }
+
+  function toggle(id) {
+    const sel = (model.get("selected") || []).slice();
+    const i = sel.indexOf(id);
+    if (i >= 0) sel.splice(i, 1); else sel.push(id);
+    model.set("selected", sel);
+    model.save_changes();
+  }
+
+  // --- display options: a view onto PlotStyle / ConditionStyle -------------
+  const details = node("details", wrap, undefined, "margin:8px 0");
+  node("summary", details, "Display options", "cursor:pointer");
+  const panel = node("div", details, undefined,
+    "display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:6px 0");
+  const scaleLabel = node("label", panel, "fluorescence scale ");
+  const scale = node("select", scaleLabel);
+  scale.dataset.role = "fluorescence_cmap";
+  for (const c of model.get("cmap_choices") || []) node("option", scale, c).value = c;
+  const boxes = {};
+  for (const [key, text] of STYLE_SWITCHES) {
+    const l = node("label", panel, undefined, "display:inline-flex;gap:3px;align-items:center");
+    const b = node("input", l);
+    b.type = "checkbox";
+    b.dataset.role = key;
+    node("span", l, text);
+    boxes[key] = b;
+  }
+  function setOption(key, value) {
+    const opts = Object.assign({}, model.get("style_options") || {});
+    opts[key] = value;
+    model.set("style_options", opts);
+    model.save_changes();
+  }
+  scale.onchange = () => setOption("fluorescence_cmap", scale.value);
+  for (const [key, b] of Object.entries(boxes)) b.onchange = () => setOption(key, b.checked);
+  const clashes = node("div", wrap, undefined, "color:#b5472a");
+
+  // --- trait -> DOM --------------------------------------------------------
+  function syncControls() {
+    const mode = model.get("mode");
+    for (const [m, b] of Object.entries(modeButtons)) {
+      const on = m === mode;
+      b.style.background = on ? "#33373d" : "#fff";
+      b.style.color = on ? "#fff" : "#33373d";
+      b.setAttribute("aria-pressed", String(on));
+    }
+    individual.checked = !!model.get("individual");
+    divs.kindSelect.value = model.get("kind");
+    const opts = model.get("style_options") || {};
+    scale.value = opts.fluorescence_cmap;
+    for (const [key, b] of Object.entries(boxes)) b.checked = opts[key] !== false;
+  }
+  function syncChips() {
+    chips.innerHTML = "";
+    for (const c of model.get("chips") || []) {
+      const chip = node("button", chips, c.name + " · " + c.id + " ×",
+        "font:inherit;padding:1px 7px;border-radius:9px;border:2px solid;" +
+        "background:#fff;cursor:pointer");
+      chip.style.borderColor = c.color;  // a property, never parsed as CSS text
+      chip.dataset.cell = String(c.id);
+      chip.title = "remove cell " + c.id;
+      chip.onclick = () => toggle(c.id);
+    }
+    const any = (model.get("selected") || []).length > 0;
+    clear.style.display = any ? "" : "none";
+    hint.style.display = any ? "none" : "";
+  }
+  function syncClashes() {
+    clashes.innerHTML = "";
+    for (const msg of model.get("clashes") || []) node("div", clashes, "⚠ " + msg);
+  }
+
+  const handlers = [];
+  function listen(events, cb) { model.on(events, cb); handlers.push([events, cb]); }
+  for (const [name, trait] of FIGURES) {
+    draw(name, trait);
+    listen("change:" + trait, () => draw(name, trait));
+  }
+  listen("change:mode change:individual change:kind change:style_options", syncControls);
+  listen("change:chips change:selected", syncChips);
+  listen("change:clashes", syncClashes);
+  syncControls();
+  syncChips();
+  syncClashes();
+
+  divs.lineage.on("plotly_click", (ev) => {
+    const p = ev && ev.points && ev.points[0];
+    if (!p || p.customdata === undefined || p.customdata === null) return;
+    const id = Number(Array.isArray(p.customdata) ? p.customdata[0] : p.customdata);
+    if (Number.isFinite(id)) toggle(id);
+  });
+
+  return () => {
+    for (const [events, cb] of handlers) model.off(events, cb);
+    for (const [name] of FIGURES) Plotly.purge(divs[name]);
+    if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+  };
+}
+export default { render };
+"""
+
+
 if _HAS_ANYWIDGET:
 
     class ROICropper(anywidget.AnyWidget):  # type: ignore[no-redef]
@@ -4440,6 +4642,250 @@ if _HAS_ANYWIDGET:
                 "notebook is run).</div>"
             )
 
+    class FluorescenceExplorer(anywidget.AnyWidget):  # type: ignore[no-redef]
+        """Click cells in a fluorescence lineage and compare them over time.
+
+        Shows four linked views: the lineage coloured by fluorescence, the
+        selected cells over time (from the founder to each cell, or the
+        descendants' median and band), the share of cells per fluorescence class,
+        and the fluorescence distribution per time bin. Clicking a cell in the
+        lineage toggles it in :attr:`selected`; the "Display options" panel edits
+        :attr:`style`.
+
+        The widget only helps *find* cells and tune a style. Both results are
+        plain Python values -- ``explorer.selected`` is a list of tracklet labels
+        and ``explorer.style`` a :class:`~acia.analysis.plot_style.PlotStyle` --
+        to pass to :func:`~acia.tracking.utils.prune_lineage` and the paper-figure
+        functions of :mod:`acia.analysis.fluorescence`.
+
+        Every figure is built in Python by the Plotly twins in
+        :mod:`acia.analysis.fluorescence_interactive`; the browser draws them and
+        reports clicks and toggles back. plotly.js is shipped with the widget, so
+        it works offline and in Colab.
+        """
+
+        fig_lineage = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        fig_traces = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        fig_classes = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        fig_distribution = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        # tracklet labels, in selection order; any sequence (a list, a numpy
+        # array) is validated into a plain list of known labels
+        selected = traitlets.Any([]).tag(sync=True)
+        mode = traitlets.Enum(["ancestors", "descendants"], "ancestors").tag(sync=True)
+        individual = traitlets.Bool(False).tag(sync=True)
+        kind = traitlets.Enum(["violin", "box", "both"], "violin").tag(sync=True)
+        # the "Display options" panel: fluorescence_cmap + ConditionStyle switches
+        style_options = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        cmap_choices = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
+        # one {id, name, color} per selected cell, in selection order
+        chips = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
+        clashes = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
+        plotly_js = traitlets.Unicode("").tag(sync=True)
+        plotly_version = traitlets.Unicode("").tag(sync=True)
+
+        _esm = _FLUORESCENCE_EXPLORER_ESM
+
+        _SWITCHES = (
+            "bar",
+            "labels",
+            "durations",
+            "boundaries",
+            "tint",
+            "events",
+            "event_lines",
+        )
+
+        def __init__(
+            self,
+            fl,
+            tracklet_graph,
+            *,
+            channel: str | None = None,
+            schedule=None,
+            style=None,
+            selected=None,
+            mode: str = "ancestors",
+            individual: bool = False,
+            bin=None,
+            classes: int = 5,
+            edges="width",
+            dist_bin=None,
+            kind: str = "violin",
+            min_n: int = 10,
+            time_unit: str = "h",
+            **kwargs,
+        ) -> None:
+            """Build the explorer from a fluorescence table and its lineage.
+
+            Args:
+                fl: Per-cell fluorescence from
+                    :func:`~acia.analysis.fluorescence.cell_fluorescence`.
+                tracklet_graph: The tracklet graph the table was measured on.
+                channel: Channel column to show (default: the first).
+                schedule: Conditions over time (anything
+                    :func:`~acia.analysis.schedule.as_schedule` accepts), or
+                    ``None`` for none.
+                style: Starting :class:`~acia.analysis.plot_style.PlotStyle`.
+                selected: Tracklet labels selected at start.
+                mode: ``"ancestors"`` or ``"descendants"`` for the trace panel.
+                individual: Draw every descendant's own line in descendants mode.
+                bin: Time bin of the class shares (multiple of the frame interval);
+                    ``None``: 15 min rounded up to the frame interval.
+                classes: Number of fluorescence classes.
+                edges: Class edges -- ``"width"``, ``"quantile"`` or explicit values.
+                dist_bin: Time bin of the distribution view; ``None``: 60 min
+                    rounded up to the frame interval.
+                kind: ``"violin"``, ``"box"`` or ``"both"``.
+                min_n: Distribution bins with fewer cells are left empty.
+                time_unit: Unit of the time axes.
+                **kwargs: Forwarded to ``anywidget.AnyWidget``.
+            """
+            import plotly
+            import plotly.offline
+
+            from acia.analysis.plot_style import FLUORESCENCE_SCALES, resolve_style
+            from acia.analysis.schedule import as_schedule
+
+            self._fl = fl
+            self._graph = tracklet_graph
+            self._channel = channel
+            self._schedule = as_schedule(schedule)
+            self._base_style = resolve_style(style)
+            self._time_unit = time_unit
+            self._class_args = {"bin": bin, "classes": classes, "edges": edges}
+            self._dist_args = {"bin": dist_bin, "min_n": min_n}
+
+            cmap = self._base_style.fluorescence_cmap
+            choices = list(FLUORESCENCE_SCALES)
+            if not isinstance(cmap, str) or cmap not in choices:
+                cmap, choices = "custom", ["custom", *choices]
+            options = {"fluorescence_cmap": cmap}
+            options.update(
+                {k: getattr(self._base_style.conditions, k) for k in self._SWITCHES}
+            )
+
+            super().__init__(
+                plotly_js=plotly.offline.get_plotlyjs(),
+                plotly_version=plotly.__version__,
+                cmap_choices=choices,
+                style_options=options,
+                mode=mode,
+                individual=individual,
+                kind=kind,
+                selected=self._valid([] if selected is None else selected),
+                **kwargs,
+            )
+            self._rebuild("all")
+            self.observe(lambda _: self._rebuild("selection"), names="selected")
+            self.observe(
+                lambda _: self._rebuild("traces"), names=["mode", "individual"]
+            )
+            self.observe(lambda _: self._rebuild("distribution"), names="kind")
+            self.observe(lambda _: self._rebuild("all"), names="style_options")
+
+        @property
+        def style(self):
+            """The :class:`~acia.analysis.plot_style.PlotStyle` the panel shows."""
+            from acia.analysis.plot_style import resolve_style
+
+            options = dict(self.style_options)
+            if options.get("fluorescence_cmap") == "custom":
+                options.pop("fluorescence_cmap")
+            return resolve_style(self._base_style, **options)
+
+        def _valid(self, cells) -> list:
+            """Known cells, once each, as plain Python values (numpy ints -> int)."""
+            out: list = []
+            for c in list(cells):
+                if hasattr(c, "item"):
+                    c = c.item()
+                if isinstance(c, float) and c.is_integer() and int(c) in self._graph:
+                    c = int(c)  # the browser sends JSON numbers
+                if c in self._graph and c not in out:
+                    out.append(c)
+            return out
+
+        @traitlets.validate("selected")
+        def _validate_selected(self, proposal):
+            return self._valid(proposal["value"])
+
+        def _rebuild(self, what: str) -> None:
+            import json
+            import warnings
+
+            from acia.analysis.fluorescence import _condition_colors
+            from acia.analysis.fluorescence_interactive import (
+                plot_class_shares_interactive,
+                plot_fluorescence_distribution_interactive,
+                plot_fluorescence_lineage_interactive,
+                plot_selected_traces_interactive,
+            )
+            from acia.analysis.plot_style import (
+                color_clashes,
+                selection_color,
+                selection_name,
+            )
+
+            style = self.style
+            common = {
+                "channel": self._channel,
+                "schedule": self._schedule,
+                "style": style,
+                "time_unit": self._time_unit,
+            }
+            figures = {}
+            # the clash check is shown in the panel instead of warning on every redraw
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                if what in ("all", "selection"):
+                    figures["fig_lineage"] = plot_fluorescence_lineage_interactive(
+                        self._fl, self._graph, highlight=self.selected, **common
+                    )
+                if what in ("all", "selection", "traces"):
+                    figures["fig_traces"] = plot_selected_traces_interactive(
+                        self._fl,
+                        self._graph,
+                        self.selected,
+                        mode=self.mode,
+                        individual=self.individual,
+                        **common,
+                    )
+                if what == "all":
+                    figures["fig_classes"] = plot_class_shares_interactive(
+                        self._fl, **self._class_args, **common
+                    )
+                if what in ("all", "distribution"):
+                    figures["fig_distribution"] = (
+                        plot_fluorescence_distribution_interactive(
+                            self._fl, kind=self.kind, **self._dist_args, **common
+                        )
+                    )
+            with self.hold_trait_notifications():
+                for trait, fig in figures.items():
+                    setattr(self, trait, json.loads(fig.to_json()))
+                self.chips = [
+                    {
+                        "id": c,
+                        "name": selection_name(slot),
+                        "color": selection_color(style, slot),
+                    }
+                    for slot, c in enumerate(self.selected)
+                ]
+                self.clashes = color_clashes(
+                    style,
+                    _condition_colors(self._schedule, style),
+                    n_selections=len(self.selected),
+                )
+
+        def _repr_html_(self) -> str:
+            """Static fallback for a non-executed/persisted notebook."""
+            return (
+                "<div style='font:12px sans-serif;color:#666;'>"
+                f"FluorescenceExplorer — {self._graph.number_of_nodes()} cells, "
+                f"selected {list(self.selected)} (interactive widget renders when "
+                "the notebook is run).</div>"
+            )
+
 else:
 
     def ROICropper(*args, **kwargs):  # type: ignore[no-redef]
@@ -4464,6 +4910,12 @@ else:
         """Stub raised when the optional ``widget`` extra is not installed."""
         raise ImportError(
             "RegistrationDashboard requires the optional dependency: pip install acia[widget]"
+        )
+
+    def FluorescenceExplorer(*args, **kwargs):  # type: ignore[no-redef]
+        """Stub raised when the optional ``widget`` extra is not installed."""
+        raise ImportError(
+            "FluorescenceExplorer requires the optional dependency: pip install acia[widget]"
         )
 
 
