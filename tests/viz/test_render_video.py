@@ -104,8 +104,12 @@ def test_auto_codec_skips_codecs_missing_from_the_build(tmp_path, monkeypatch):
 def test_unusable_explicit_codec_raises_with_reason(tmp_path):
     pytest.importorskip("av")
     with pytest.raises(RuntimeError, match="no_such_codec_xyz"):
-        render_video(_source(), str(tmp_path / "x.mp4"), codec="no_such_codec_xyz",
-                     backend="pyav")
+        render_video(
+            _source(),
+            str(tmp_path / "x.mp4"),
+            codec="no_such_codec_xyz",
+            backend="pyav",
+        )
 
 
 def test_empty_source_raises(tmp_path):
@@ -141,8 +145,12 @@ def test_ffmpeg_params_select_imageio_under_auto(tmp_path, monkeypatch):
 
 def test_ffmpeg_params_with_pyav_backend_is_an_error(tmp_path):
     with pytest.raises(ValueError, match="imageio"):
-        render_video(_source(), str(tmp_path / "p.mp4"), backend="pyav",
-                     ffmpeg_params=["-crf", "30"])
+        render_video(
+            _source(),
+            str(tmp_path / "p.mp4"),
+            backend="pyav",
+            ffmpeg_params=["-crf", "30"],
+        )
 
 
 def test_unknown_backend_is_an_error(tmp_path):

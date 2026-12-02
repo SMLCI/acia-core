@@ -722,7 +722,12 @@ def _render_video_pyav(
             continue
         try:
             container, stream = _open_pyav_stream(
-                filename, candidate, width + pad_w, height + pad_h, framerate, pixelformat
+                filename,
+                candidate,
+                width + pad_w,
+                height + pad_h,
+                framerate,
+                pixelformat,
             )
             break
         except Exception as exc:  # noqa: BLE001 -- any failure means "try the next one"
@@ -731,7 +736,9 @@ def _render_video_pyav(
         raise RuntimeError("render_video: no usable encoder -- " + "; ".join(errors))
 
     if errors:
-        logging.info("render_video: using %s (skipped %s)", candidate, "; ".join(errors))
+        logging.info(
+            "render_video: using %s (skipped %s)", candidate, "; ".join(errors)
+        )
 
     with container:
         for image in (first, *(_video_frame(im.raw) for im in frames)):
@@ -740,7 +747,7 @@ def _render_video_pyav(
                 container.mux(packet)
         for packet in stream.encode():  # flush
             container.mux(packet)
-    return candidate
+    return str(candidate)
 
 
 def render_video(
@@ -788,7 +795,9 @@ def render_video(
             else imageio), ``"pyav"`` or ``"imageio"``.
     """
     if backend not in ("auto", "pyav", "imageio"):
-        raise ValueError(f"backend must be 'auto', 'pyav' or 'imageio', got {backend!r}")
+        raise ValueError(
+            f"backend must be 'auto', 'pyav' or 'imageio', got {backend!r}"
+        )
 
     use_pyav = backend == "pyav"
     if backend == "auto" and ffmpeg_params is None:
@@ -801,7 +810,9 @@ def render_video(
 
     if use_pyav:
         if ffmpeg_params is not None:
-            raise ValueError("ffmpeg_params needs the imageio backend (backend='imageio')")
+            raise ValueError(
+                "ffmpeg_params needs the imageio backend (backend='imageio')"
+            )
         _render_video_pyav(
             image_source, filename, framerate, codec, pixelformat, macro_block_size
         )
