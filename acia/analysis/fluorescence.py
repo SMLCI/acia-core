@@ -288,7 +288,9 @@ def frame_times(fl: pd.DataFrame, frames: Any) -> np.ndarray:
     step_per_frame = (tm[-1] - tm[0]) / (fr[-1] - fr[0]) if len(fr) > 1 else _step(fl)
     out = np.interp(x, fr, tm)
     out = np.where(x < fr[0], tm[0] - (fr[0] - x) * step_per_frame, out)
-    return np.where(x > fr[-1], tm[-1] + (x - fr[-1]) * step_per_frame, out)
+    return np.asarray(
+        np.where(x > fr[-1], tm[-1] + (x - fr[-1]) * step_per_frame, out), dtype=float
+    )
 
 
 def _cell_span(
@@ -493,7 +495,7 @@ def population_median(fl: pd.DataFrame, *, channel: str | None = None) -> pd.Dat
 def class_edges(
     fl: pd.DataFrame,
     classes: int = 5,
-    edges: str | Sequence[float] = "width",
+    edges: str | Sequence[float] | np.ndarray = "width",
     *,
     channel: str | None = None,
     percentile_range: tuple[float, float] = (1, 99),
@@ -542,19 +544,21 @@ def class_edges(
             UserWarning,
             stacklevel=2,
         )
-    return unique
+    return np.asarray(unique, dtype=float)
 
 
 def _bin_index(fl: pd.DataFrame, width: float) -> np.ndarray:
     # bins aligned to the movie start; tiny epsilon so a timepoint exactly on an
     # edge lands in the bin it opens despite float noise
-    return np.floor(fl["time"].to_numpy(dtype=float) / width + 1e-9).astype(int)
+    return np.asarray(
+        np.floor(fl["time"].to_numpy(dtype=float) / width + 1e-9), dtype=int
+    )
 
 
 def class_shares(
     fl: pd.DataFrame,
     bin: Any = None,
-    edges: Sequence[float] | None = None,
+    edges: Sequence[float] | np.ndarray | None = None,
     *,
     channel: str | None = None,
     classes: int = 5,
@@ -576,12 +580,10 @@ def class_shares(
     """
     col = _value_column(fl, channel)
     width = bin_width(fl, bin, "15 min")
-    edges = class_edges(
-        fl, classes, "width" if edges is None else edges, channel=channel
-    )
+    e = class_edges(fl, classes, "width" if edges is None else edges, channel=channel)
     data = fl.dropna(subset=[col])
-    k = len(edges) + 1
-    cls = np.searchsorted(edges, data[col].to_numpy(dtype=float), side="right")
+    k = len(e) + 1
+    cls = np.searchsorted(e, data[col].to_numpy(dtype=float), side="right")
     b = _bin_index(data, width)
     counts = pd.crosstab(b, cls).reindex(columns=range(k), fill_value=0)
     n_obs = counts.sum(axis=1)
@@ -592,13 +594,13 @@ def class_shares(
     out.insert(0, "center", (out.index.to_numpy() + 0.5) * width)
     out.insert(0, "start", out.index.to_numpy() * width)
     out = out.reset_index(drop=True)
-    out.attrs["edges"] = list(map(float, edges))
+    out.attrs["edges"] = list(map(float, e))
     out.attrs["bin"] = width
     out.attrs["time_unit"] = fl.attrs.get("time_unit")
     return out
 
 
-def class_labels(edges: Sequence[float]) -> list[str]:
+def class_labels(edges: Sequence[float] | np.ndarray) -> list[str]:
     """Human-readable range of every class, low to high."""
     e = [f"{v:.4g}" for v in edges]
     k = len(e) + 1
@@ -688,7 +690,8 @@ def _finish(
         # the bars sit above the axes; shrink the axes until they fit the figure
         fig.canvas.draw()
         renderer = fig.canvas.get_renderer()  # type: ignore[attr-defined]
-        top = strip.get_tightbbox(renderer).y1 / fig.bbox.height
+        bbox = strip.get_tightbbox(renderer)
+        top = bbox.y1 / fig.bbox.height if bbox is not None else 0.0
         if top > 0.99:
             pos = ax.get_position()
             over = top - 0.99
@@ -934,7 +937,7 @@ def plot_fluorescence_lineage(
                     annotation_clip=False,
                 )
         _finish(fig, ax, schedule, style, time_unit, own)
-    return fig
+    return cast("Figure", fig)
 
 
 def plot_selected_traces(
@@ -1058,7 +1061,7 @@ def plot_selected_traces(
             )
             _legend_right(ax, title=title)
         _finish(fig, ax, schedule, style, time_unit, own)
-    return fig
+    return cast("Figure", fig)
 
 
 def plot_class_shares(
@@ -1134,7 +1137,7 @@ def plot_class_shares(
             )
         fig.acia_class_edges = list(map(float, e))  # type: ignore[attr-defined]
         _finish(fig, ax, schedule, style, time_unit, own)
-    return fig
+    return cast("Figure", fig)
 
 
 def plot_fluorescence_distribution(
@@ -1216,4 +1219,4 @@ def plot_fluorescence_distribution(
         ax.set_xlim(*_time_range(fl, f))
         ax.set_ylim(bottom=0)
         _finish(fig, ax, schedule, style, time_unit, own)
-    return fig
+    return cast("Figure", fig)

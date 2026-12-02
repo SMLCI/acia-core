@@ -35,7 +35,7 @@ import re
 import warnings
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from acia.analysis.plot_style import (
     AXIS,
@@ -50,6 +50,7 @@ from acia.analysis.plot_style import (
 if TYPE_CHECKING:
     import plotly.graph_objects as go
     from matplotlib.axes import Axes
+    from matplotlib.figure import Figure
 
 
 @dataclass(frozen=True)
@@ -561,7 +562,7 @@ def draw_schedule(
     if not cs.bar or (not spans and not events):
         return None
 
-    fig = ax.figure
+    fig = cast("Figure", ax.figure)
     fs = style.font_size
     ax_w_in = ax.get_position().width * fig.get_figwidth()
     ax_h_in = ax.get_position().height * fig.get_figheight()
