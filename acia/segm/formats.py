@@ -3,12 +3,16 @@
 import gzip
 import json
 import warnings
+from collections import defaultdict
+from collections.abc import Sequence
 from pathlib import Path
 
 import numpy as np
+import tifffile
 from tifffile import imread
 
 from acia.base import Contour, ImageSequenceSource, Instance, Overlay
+from acia.segm.rasterize import frame_label_mask
 from acia.utils import largest_polygon, multi_mask_to_polygons
 
 
@@ -201,6 +205,72 @@ def save_segmentation(path: str | Path, overlay: Overlay) -> Path:
     return path
 
 
+def _check_fits_source(
+    overlay: Overlay,
+    source: ImageSequenceSource,
+    stored_num_frames: int | None,
+    path: Path,
+) -> None:
+    """Refuse a segmentation that cannot belong to ``source``.
+
+    A segmentation artifact is matched to its movie only by folder and file
+    name, so a stale one -- e.g. from an earlier export of the same
+    ``posNNN_roiNNN`` with other ROIs, registration or ``max_frames`` -- would
+    otherwise load silently and be drawn over images it was not computed on.
+    What can be checked cheaply is checked: detections past the last frame or
+    outside the image are an error; a stored extent shorter than the movie is
+    only a warning, since trailing frames may legitimately hold no cells.
+    """
+    hint = (
+        "Was it computed on a different image sequence (e.g. an earlier ROI "
+        "export)? Re-run the segmentation for this sequence."
+    )
+    frames = [int(c.frame) for c in overlay.contours]
+    if stored_num_frames is not None and stored_num_frames > source.size_t:
+        raise ValueError(
+            f"{path} spans {stored_num_frames} frames but the image sequence has "
+            f"only {source.size_t}. {hint}"
+        )
+    if frames and max(frames) >= source.size_t:
+        raise ValueError(
+            f"{path} has detections on frame {max(frames)} but the image "
+            f"sequence has only {source.size_t} frames. {hint}"
+        )
+
+    height: int | None
+    width: int | None
+    try:
+        height, width = source.size_h, source.size_w
+    except (AttributeError, NotImplementedError):
+        height = width = None
+    if height and width and overlay.contours:
+        coords = np.concatenate(
+            [
+                np.asarray(c.coordinates, dtype=np.float64).reshape(-1, 2)
+                for c in overlay.contours
+            ]
+        )
+        # one pixel of slack: polygon outlines may run along the far border
+        if (
+            coords.min() < -1
+            or coords[:, 0].max() > width + 1
+            or coords[:, 1].max() > height + 1
+        ):
+            raise ValueError(
+                f"{path} has detections outside the {width}x{height} px image "
+                f"(x up to {coords[:, 0].max():.0f}, y up to "
+                f"{coords[:, 1].max():.0f}). {hint}"
+            )
+
+    if stored_num_frames is not None and stored_num_frames < source.size_t:
+        warnings.warn(
+            f"{path} spans {stored_num_frames} frames but the image sequence has "
+            f"{source.size_t}. That is fine if the last frames hold no cells, "
+            f"otherwise the segmentation is stale. {hint}",
+            stacklevel=3,
+        )
+
+
 def _parse_segmentation_archive(path: Path) -> tuple[list[Contour], int]:
     """Contours and stored frame extent from an ``.npz`` segmentation archive."""
     with np.load(path, allow_pickle=False) as data:
@@ -277,9 +347,10 @@ def load_segmentation(
     with open(resolved, "rb") as raw_file:
         magic = raw_file.read(2)
 
+    stored_num_frames: int | None = None
     if magic == b"PK":  # zip container -> numpy .npz archive
-        contours, num_frames = _parse_segmentation_archive(resolved)
-        overlay = Overlay(contours, frames=list(range(num_frames)))
+        contours, stored_num_frames = _parse_segmentation_archive(resolved)
+        overlay = Overlay(contours, frames=list(range(stored_num_frames)))
     else:  # simple-segmentation JSON, gzipped (\x1f\x8b) or plain
         opener = gzip.open if magic == b"\x1f\x8b" else open
         with opener(resolved, "rt", encoding="utf-8") as input_file:  # type: ignore[operator]
@@ -287,6 +358,8 @@ def load_segmentation(
 
     if source is None:
         return overlay
+
+    _check_fits_source(overlay, source, stored_num_frames, resolved)
 
     # the source is the authority on both the frame extent and the time model
     overlay = Overlay(overlay.contours, frames=list(range(source.size_t)))
@@ -315,11 +388,86 @@ def load_ctc_segmentation(segmentation_path: Path) -> Overlay:
             poly = largest_polygon(poly)
             if poly is None:
                 continue
-            points = np.array(poly.exterior.coords.xy)
+            # (N, 2) as Contour expects -- `coords.xy` alone is (2, N)
+            points = np.array(poly.exterior.coords.xy).T
             overlay.add_contour(Contour(points, -1, frame_id, c_id, "cell"))
             c_id += 1
 
     return overlay
+
+
+def save_ctc_segmentation(
+    path: str | Path,
+    images: ImageSequenceSource,
+    overlay: Overlay,
+    prefix: str = "mask",
+) -> Path:
+    """Store a segmentation ``Overlay`` as Cell Tracking Challenge (CTC) masks.
+
+    Writes one ``{prefix}NNNN.tif`` 16-bit instance label mask per image frame
+    (``prefix="mask"`` is the CTC result layout, ``"man_seg"`` the ground-truth
+    one). Frames without detections get an all-zero mask, so the stack always
+    spans ``images.size_t`` and stays aligned with the movie. Read it back with
+    :func:`load_ctc_segmentation`.
+
+    Instances are numbered ``1..n`` per frame, as CTC segmentation requires
+    unique labels within a frame. ``cont.label`` is not used (it is usually a
+    class, e.g. ``"cell"``), and neither are contour ids (they are global and
+    can exceed 16 bit). Ids are therefore **not** preserved -- use
+    :func:`save_segmentation` for lossless persistence. To export a tracking
+    result with lineage, use :func:`acia.tracking.formats.save_tracking`.
+
+    Args:
+        path: output directory (created if missing).
+        images: the image sequence the segmentation belongs to -- used for the
+            mask size and the frame extent.
+        overlay: the segmentation to store.
+        prefix: mask file name prefix.
+
+    Returns:
+        The directory written.
+
+    Raises:
+        ValueError: if the overlay holds a frame beyond ``images.size_t``, or a
+            frame holds more instances than fit into 16 bit.
+    """
+    path = Path(path)
+
+    size_t = images.size_t
+    by_frame: dict[int, list] = defaultdict(list)
+    for cont in overlay:
+        by_frame[int(cont.frame)].append(cont)
+
+    if by_frame and max(by_frame) >= size_t:
+        raise ValueError(
+            f"Overlay holds frame {max(by_frame)} but the image sequence has only "
+            f"{size_t} frames -- overlay and images do not match."
+        )
+
+    max_label = np.iinfo(np.uint16).max
+    for frame, conts in by_frame.items():
+        if len(conts) > max_label:
+            raise ValueError(
+                f"Frame {frame} holds {len(conts)} instances; CTC masks are 16 bit "
+                f"and fit at most {max_label}."
+            )
+
+    height, width = next(iter(images)).raw.shape[:2]
+
+    path.mkdir(parents=True, exist_ok=True)
+    for t in range(size_t):
+        conts = by_frame.get(t, [])
+        # exact_polygons: the masks are a persisted record, so no 1 px dilation
+        mask = frame_label_mask(
+            conts,
+            height=height,
+            width=width,
+            labels=range(1, len(conts) + 1),
+            exact_polygons=True,
+        ).astype(np.uint16)
+        tifffile.imwrite(path / f"{prefix}{t:04d}.tif", mask, compression="zlib")
+
+    return path
 
 
 def read_ctc_segmentation_native(segmentation_path: Path) -> Overlay:
@@ -338,14 +486,15 @@ def read_ctc_segmentation_native(segmentation_path: Path) -> Overlay:
 
     segm_masks = [imread(segm_file) for segm_file in segm_mask_files]
 
-    return overlay_from_masks(segm_masks)  # type: ignore[arg-type]
+    return overlay_from_masks(segm_masks)
 
 
-def overlay_from_masks(segm_masks: np.ndarray) -> Overlay:
+def overlay_from_masks(segm_masks: np.ndarray | Sequence[np.ndarray]) -> Overlay:
     """Create a multi-frame overlay from an array of masks
 
     Args:
-        segm_masks (np.ndarray): mask array [T x H x W]
+        segm_masks (np.ndarray | Sequence[np.ndarray]): mask array [T x H x W], or
+            one [H x W] mask per frame (their dtypes may differ)
 
     Returns:
         Overlay: returns the multi-frame overly with cell instances
@@ -370,6 +519,9 @@ def overlay_from_masks(segm_masks: np.ndarray) -> Overlay:
 
         # for every label create an instance and add it to the contour
         for label in labels:
+            # a plain int: a numpy scalar of a narrow mask dtype (uint16) would
+            # overflow in label arithmetic downstream
+            label = int(label)
             bbox = boxes[label - 1] if label - 1 < len(boxes) else None
             instance = Instance(
                 mask=mask, frame=frame_id, label=label, id=uid, bbox=bbox

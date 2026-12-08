@@ -119,6 +119,39 @@ class TestFlowposeRTSegmenter(unittest.TestCase):
         )
         self.assertEqual(overlay.numFrames(), 5)
 
+    def _segment_masks(self, masks, **kwargs):
+        """Segment a movie for which the fake network returns ``masks``."""
+        processor = FlowposeRTSegmenter(device="cpu", autorelease=False, **kwargs)
+        remaining = iter(masks)
+        processor.model.segment = lambda stack: np.stack(
+            [next(remaining) for _ in range(len(stack))]
+        )
+        return processor(THWCSequenceSource(np.zeros((*masks.shape, 1), np.uint8)))
+
+    def test_masks_are_uint16_only_where_every_label_fits(self):
+        masks = np.zeros((3, 8, 8), dtype=np.int32)
+        masks[0, 1:3, 1:3] = 65535
+        masks[1, 1:3, 1:3] = 65536  # frame 2 stays empty
+
+        overlay = self._segment_masks(masks, batch_size=2)
+
+        self.assertEqual(overlay.numFrames(), 3)
+        self.assertEqual(
+            [(c.frame, c.label, c.mask.dtype) for c in overlay],
+            [(0, 65535, np.uint16), (1, 65536, np.int32)],
+        )
+        for cont in overlay:
+            self.assertIs(type(cont.label), int)
+            self.assertEqual(cont.area, 4)
+            np.testing.assert_array_equal(cont.mask, masks[cont.frame])
+
+    def test_masks_do_not_pin_their_batch(self):
+        masks = np.ones((4, 8, 8), dtype=np.int32)
+        masks[:, 0] = 0
+        masks[2, 7, 7] = 70000
+        for cont in self._segment_masks(masks):
+            self.assertIsNone(cont.mask.base)
+
     def test_weights_path_loads_local_checkpoint(self):
         """weights_path -> Segmenter.from_path (no download), model names the contract."""
         processor = FlowposeRTSegmenter(

@@ -14,6 +14,263 @@ as the work lands.
 
 ## [Unreleased]
 
+### Added
+
+**Syncing an overlay with a filtered table, and CTC segmentation export:**
+- `Overlay.select_ids(ids)` keeps only the contours whose id is in `ids`, e.g.
+  `overlay.select_ids(df[df.area > 50].index)`. The frame axis and time model are kept, so
+  exports stay aligned with the movie even when a frame loses all of its detections.
+- `acia.segm.formats.save_ctc_segmentation(path, images, overlay)` writes a plain segmentation
+  as Cell Tracking Challenge masks (one uint16 `maskNNNN.tif` per image frame, labels `1..n`
+  per frame). Before this, CTC export required a tracking result.
+
+**napari-style track tails in acia videos, and a bridge to napari's 2D and 3D space-time views:**
+- `acia.viz.render_tracks` draws each cell's recent path as a fading tail (napari's `tail_length`
+  / `head_length`), one color per cell cycle, with the daughters' tracks joined to the
+  mother's at a division. With `tracklet_graph` and the default colors, a tail has the color
+  `render_tracking_mask` gives that cell, so the two chain into one video.
+- `acia.tracking.tracks_table` flattens a tracking into napari's `[track_id, t, y, x]` table,
+  plus the lineage `graph` and per-row `generation`. It needs no napari install.
+- `acia.napari.view_tracking` (new `napari` extra) opens the movie, labels and tracks in napari.
+  `mode="spacetime"` stacks the frames into a volume with time as its depth axis, so each
+  lineage becomes a 3D curve that forks at every division; scrubbing time grows it.
+  `to_napari_tracks` returns the `add_tracks` arguments for your own napari session.
+- `RenderedSequenceSource(..., pass_frame=True)` hands the frame index to the draw function.
+
+**Cross-run plots: choose, order and colour the conditions; see them over time, one at a
+time** (`acia.analysis.results`):
+- `distribution` and `dynamics` take `order=` (which groups, in which order -- a subset
+  leaves the rest out) and `palette=` (a `{group: colour}` mapping or a list). Static plots
+  are now coloured per group. `group_palette(groups)` fixes one colour per group for every
+  plot; `natural_sorted(values)` is the default group order.
+- `plot_over_time(df, value, kind=("violin", "dots", "bars"), by="condition", ...)`:
+  per-cell doubling time or μ over the experiment, one colour per group, each group's mean
+  (the reported value) dashed. Interactively, each group is a legend group and every
+  layer its own entry, so one condition or one layer can be hidden.
+- `step_through(plot_fn, df, order, ...)` re-draws any of these plots with one more group
+  per step, axes and colours fixed: one PNG per step for slides, or a plotly slider.
+- `division_census_table(rs)` sums the runs' division census per group and warns, naming
+  the group, when no cell divided (the group is then missing from every per-cell table and
+  from a Monod fit on them) or when only a minority did.
+- `plot_monod(fit, ci=0.95)` shades the confidence band of the fitted curve
+  (`MonodFit.band`, delta method on the fit's covariance, now stored in `MonodFit.cov`).
+
+**Cells that never divide are accounted for, not dropped**
+(`acia.analysis.doubling_time`):
+- `classify_tracklets(tracklet_graph, source)` gives every tracklet a status (`divided`,
+  `censored`, `excluded`) and a reason (alive at movie end, lost, present at start, one
+  daughter, …), so nothing disappears silently from the doubling-time analysis.
+- `growth_rate.fit_tracklet_sizes(overlay, tracklets, source)` fits any tracklet's size,
+  dividing or not: a non-growing cell measures μ ≈ 0 with its own interval.
+- `division_census(status, sizes, arrest_min_observation=…, arrest_max_growth=0.2)` reports
+  `n_divided`, `n_censored`, `n_long_not_divided`, `n_arrested` and `fraction_divided`. It is
+  a report, not an analysis input; undefined values are `None`.
+- `cell_cycle.plot_fit_vs_doubling` (static) and a reworked
+  `plot_fit_vs_doubling_interactive`: μ_fit against ln 2 / DT with both intervals as error
+  bars, coloured (and, interactively, toggleable) by flag reason.
+
+**`summary.json` sections have an owner.** `update_summary` attributes the section to the
+stage context open on that folder (built with `stage=`, not yet finished), recorded as
+`summary_sections` in its manifest entry; no notebook change is needed. Entries from
+before this have no owner and their sections are kept by `clear_stage`.
+`acia.analysis.cell_cycle.remove_summary_sections(output_dir, sections)` is the atomic
+undo of `update_summary`.
+
+**`acia.viz.annotate_sequence(source, *, timepoints, pixel_size, ...)`** — burns a time
+stamp and a scale bar into every frame of a movie, lazily (frames are drawn on demand).
+By default it adds a black band **below** the image (`placement='border_bottom'`: time on
+the left, scale bar with its length label on the right), so nothing covers the cells;
+`'border_top'` puts the band above and `'overlay'` draws onto the image in small boxes,
+keeping the frame size. Pass the calibration of the *original* source — the rendered
+overlays (`render_segmentation_mask` & co.) do not carry it; without a pixel size or
+timepoints the bar or time is skipped with a warning. The default band height keeps the
+frame height even, as yuv420p video requires. Two fixes in the older burn-in renderers:
+`render_time` drew the text at the raw `xy_position`, so relative (float) positions put
+it at the top-left corner; `render_scalebar` and `draw_scale_bar` ignored `color` for
+the bar itself (always white).
+
+**`acia.base.warp_rotated_crop(raw, spec)`** — the frame-level half of
+`RotatedCropSequenceSource`, factored out so a caller holding a decoded frame can crop it
+without going back through the lazy view. The class now delegates to it, so there is one
+implementation of that warp matrix (as there is one `acia.registration.apply_correction`).
+
+**`acia.registration.invert(transform)`** — the transform that undoes a `FrameTransform`
+(`compose(t, invert(t))` is the identity). Pivot-independent, like `compose`, so it needs no
+frame shape.
+
+**`RegisteredSequenceSource.transform_for` / `.spec_for` / `.crop_rotated`** — the
+missing-transform policy (`on_missing`, the `missing_frames` bookkeeping) now lives in
+`transform_for`, so a caller that wants to *compose* the correction rather than apply it to
+pixels can ask for the transform and still be counted in the per-position report. `spec_for`
+carries a reference-frame crop spec back into one frame's own coordinates, and
+`crop_rotated` on a corrected view returns a `RegisteredRotatedCropSource`, which crops the
+raw frame in a single warp instead of resampling twice.
+
+
+**Exporting curated ROIs** (`acia.roi_export.export_rois`) — the writing half of the
+curation workflow, moved out of `SequencePreprocessing.ipynb` and now tested:
+- One TIFF per selection, named from a template (`position`, `roi_nb`, `label`, `id`), with
+  the positions that carry no ROI skipped.
+- Optional per-position drift correction first (`registration_method_name`), with the ROI
+  interiors kept out of the registration objective and each ROI's anchor frame carried onto
+  the corrected view. Anchors outside the exported range are rejected before any
+  registration work starts.
+- `max_frames` truncates each position before registering and cropping, so a quick test run
+  never mixes registered and unregistered frames; `progress=False` silences the bars.
+
+**Correcting acquisition slips** (`acia.segm.acquisition_fixes`) — when the microscope
+images one position twice in a row, every later slot of a multi-position ND2/CZI holds the
+image of the slot before it. acia now undoes that in memory, without writing to the raw file:
+- `open_sequence(path, acquisition_fixes=[(t, position), ...])` names the raw slot(s) that
+  hold the repeated image. `SequenceFile.position(i)` then reads every frame from where it
+  actually landed; `SequenceFile.raw_position(i)` keeps the file's own order. Positions the
+  shift runs through end one frame early.
+- `save_fixes(path, slips)` writes `<file>.acia-fixes.json` next to the raw file, and
+  `open_sequence` picks it up automatically. `acquisition_fixes=[]` forces the raw order.
+- `detect_acquisition_slips(seqfile)` suggests slips from the per-image stage XY: two
+  consecutive images at the same place. ND2/CZI readers gain `stage_xy(frame)` and
+  `SequenceFile` gains `stage_positions()`.
+- The fixes are recorded in the manifest `source` block. `load_selection` /
+  `load_registration` reopen the file with them and warn when a passed source uses others.
+
+### Changed
+
+**Per-cell growth rates come with their uncertainty, and cells are flagged by what the
+measurement can resolve** (`acia.analysis.growth_rate.compute_cell_growth_rates`):
+- `compute_doubling_times` adds `doubling_time_lo`/`doubling_time_hi` (the narrowest and
+  widest cycle the frames allow: birth and division are each only known to within one
+  frame interval), `doubling_time_sd` (`Δ/√6` for equal frames) and `frame_gap` (frames
+  between the mother's last and the daughters' first observation).
+- The size fit adds `mu_fit_ci_lo`/`mu_fit_ci_hi`, optional HAC (Newey-West) standard
+  errors (`se_type='hac'`), the smallest/largest frame-to-frame size ratio, and
+  `mu_from_dt_se`/`_lo`/`_hi` from the frame timing.
+- **Flags changed.** A cell is now flagged when its two rates differ by more than
+  `agreement_z` (default 2) combined standard errors (`agreement_z` column), or when its
+  size drops below `size_jump_ratio` (0.65) times the previous frame (*missed division?*) or
+  jumps above its inverse (*merged cells?*). The R² rule is off by default
+  (`r2_min=None`): one cycle spans only ln 2 in log-size, so R² ≥ 0.9 flagged healthy cells
+  for ordinary segmentation noise. The fixed relative tolerance is opt-in (`rel_tol=None`).
+  **Existing calls that relied on the defaults flag different cells.**
+- `flag_report(rates)` counts flagged cells per reason, next to the thresholds used
+  (`rates.attrs["flag_thresholds"]`).
+
+**`scale()` takes one `on_existing` instead of `exist_ok`/`exist_skip`** — the same
+`'skip' | 'overwrite' | 'error'` vocabulary as `export_rois`, decided per stage notebook
+and execution folder:
+- `'skip'` is the former `exist_skip=True`: a stage that already ran is kept unless an
+  input it recorded changed, and once one stage re-runs every later stage of the chain does.
+- `'overwrite'` is new: before any stage runs, every stage in `analysis_script` is
+  cleared (see `clear_stage` below), and its executed notebook (+ `.html`) is deleted. Stages
+  not in `analysis_script` are kept, so `scale(..., ['03_DoublingTime.ipynb'],
+  on_existing='overwrite')` redoes only that stage. A notebook is matched to its stage(s)
+  through the `code.notebook` the manifest records.
+- `'error'` (the default) refuses a folder in which one of the stages already ran; the
+  source fails and the others still run. Previously the default refused any existing
+  folder.
+- `exist_ok`/`exist_skip` still work and warn (`DeprecationWarning`): `exist_skip=True`
+  → `'skip'`, `exist_ok=True` → `'overwrite'`, `exist_ok=False` → `'error'`. Passing both
+  styles raises `TypeError`.
+
+**`StageContext.clear(stage)` (now also `acia.analysis.stage.clear_stage(output_dir,
+stage)`) no longer deletes other stages' results.**
+- It used to unlink every *file* the stage recorded. That included `summary.json`, which
+  every stage writing a summary records, so clearing 03_DoublingTime also wiped
+  03_GrowthRate's numbers. Now a file another stage also recorded is kept, as directories
+  already were.
+- Inside a shared directory (`figures/`) the stage's own artifacts (written via
+  `ctx.output_path`) are removed, so its figures do not outlive it.
+- Its `summary.json` sections are removed (see below). The file is deleted once empty.
+
+**The SequenceDashboard gallery no longer reflows on hover.** Hovering a position row
+used to animate that row's height to a large preview, pushing every row below it down
+and shifting the list under the pointer. Rows now keep their fixed height; the larger
+preview is a single popover placed beside the gallery (never over it), centred on the
+hovered row and clamped into the image pane (`placePreview` in the dashboard ESM). It
+ignores the pointer, so moving down the list just moves the preview along.
+`roi_export_viewer` gains `box_size` (default `max_size`): the player is a fixed square
+box with `object-fit: contain`, so switching between ROIs of different aspect ratios no
+longer resizes the panel.
+
+**`export_rois` no longer holds a whole position in memory, and a re-run only exports
+what is new.** Two changes to `acia.roi_export.export_rois`, plus the handle hygiene
+around it:
+- A position's frames are now walked **once**, and each frame is cropped for every ROI of
+  that position while it is in hand. Previously the whole position was read into memory up
+  front (`materialize()`, one `(T, H, W, C)` array — gigabytes on a long timelapse) and then
+  re-read per ROI, re-correcting the same full frame once for every ROI. Peak memory is now
+  the ROI stacks being filled, bounded by the new `max_roi_buffer_bytes` (default 2 GiB,
+  which splits the ROIs over as many passes as it takes), plus the frames the reader holds
+  (`chunk_frames`, default 8, read ahead on one background thread so a network read overlaps
+  the warping). Neither grows with the length of the timelapse.
+- **The drift correction is now composed into the crop, so each exported pixel is
+  interpolated once instead of twice.** The export used to correct the whole frame onto the
+  reference grid and then resample that into the ROI rectangle; it now carries the rectangle
+  back into the uncorrected frame's own coordinates and takes the crop in a single warp.
+  The two warps are affine and compose exactly — verified to 1e-13 on point mapping and
+  0.004 px on a blob centroid — so it is the same region, but less blurred (a Gaussian blob's
+  peak loses ~0.9% to the second resample) and much cheaper: on a 2048×2048 frame the
+  full-frame warp was 2.53 ms of the 2.77 ms per-frame warp cost at one ROI. **This changes
+  exported pixel values** (mean |difference| ~0.02% of range on smooth content, ~1% on
+  hard-edged content), so an export is no longer byte-identical to one made by an earlier
+  version. Each `roi_export.json` entry now records `crop_pipeline`, so a future change here
+  re-exports instead of mixing two resamplings in one folder; files written before this (which
+  carry no recorded settings at all) are still kept by `on_existing='skip'` — pass
+  `on_existing='overwrite'` once if you want a folder consistently on the new pipeline.
+- **Re-running is incremental** (`on_existing`, default `'skip'`): a selection whose file is
+  already there, unchanged and complete, is skipped, and a position whose ROIs are all
+  skipped is never opened, read or registered — so drawing one more ROI in the dashboard and
+  re-running the export costs one position. This is also how an interrupted export resumes.
+  `roi_export.json` is now written after every ROI rather than once at the end, each entry
+  records the selection's geometry and the settings that change pixels, and each TIFF is
+  written beside its target and renamed into place so a killed run cannot leave a truncated
+  file that looks finished (`verify_existing` header-checks one that was written before this
+  was true). `roi_nb` is kept stable across runs — a selection keeps the number it was given,
+  so inserting a new ROI no longer renumbers (and silently reassigns) the existing files.
+  `on_existing='overwrite'` restores the previous always-redo behaviour; `'error'` refuses.
+  `roi_export.json` is now `acia.roi_export/v2`; v1 files are still read.
+- `CZISequenceSource.close()` / `ND2SequenceSource.close()` and
+  `SequenceFile.release(index)` are new: a per-position reader is now released when the
+  export is done with it, instead of one open file handle per position accumulating for the
+  life of the kernel (`SequenceFile.close()` could not release CZI/ND2 readers at all, since
+  neither defined `close`). `export_rois` also closes the `RegistrationDashboard` it builds
+  (which pinned every position's transforms and the whole `SequenceFile`), closes its
+  per-position progress bar, and sends the dashboard's per-frame progress message at most
+  every 50 ms rather than once per frame. `render_roi_preview` closes the handle it opens, so
+  reviewing a folder of ROIs no longer holds one decoded stack per preview.
+
+### Fixed
+- `load_ctc_segmentation` built contours with transposed `(2, N)` coordinates, so any
+  geometry access (`area`, `center`, ...) on them crashed.
+- **A frame that could not be read is no longer a permanent registration failure.**
+  Registration (`RegistrationDashboard.batch_apply`, and so `export_rois`) used to record
+  an `OSError` while reading a frame (e.g. `EIO` from a network share that dropped) like a
+  failed fit, and resume counted it as done. The position was skipped on every later run,
+  and an ROI anchored on such a frame failed with "no transform for anchor frame" until its
+  record was deleted from `registration_transforms.json` by hand. Now:
+  - each failure is recorded with its kind (`failed_kinds`): `"io"` for `OSError` (incl.
+    `TimeoutError`/`ConnectionError`) or an error raised inside the nd2/tiff/CZI readers,
+    `"registration"` for everything else. The file schema is `acia.registration/v2`; v1
+    files still load, a saved reason starting with `OSError`/`IOError`/`TimeoutError`/
+    `ConnectionError` counts as `"io"`;
+  - an I/O error is retried within the run with a freshly opened reader for the raw slot
+    the frame comes from (after 1, 2 and 4 s; `acia.io_retry`);
+  - **I/O failures are retried on resume**: a position with any is never skipped, and it
+    resumes from its earliest I/O failure (frames after it are estimated again, since
+    under `reanchor`/`chained` they may depend on it). `"registration"` failures are kept
+    and not retried, as before;
+  - the per-position report says `N FAILED (I/O, will retry on next run)`, and the
+    anchor-frame error says whether a re-run retries it. It also numbers the position
+    1-based like every other line (it said `pos 13` for `pos 014`);
+  - with acquisition fixes, releasing a position after export also closes the
+    neighbouring raw positions' readers it borrowed frames from.
+- `update_summary` wrote a bare `NaN` (invalid JSON) for undefined values, e.g. the
+  population doubling time of a run that did not grow. Non-finite numbers are now written
+  as `null`.
+- `hover_table` (interactive cell plots) showed row numbers for tables read back from CSV;
+  it now uses the `tracklet` column when there is one. `valid` read back as text is parsed.
+- `plot_doubling_time_hose`'s docstring said a cell counts up to its last frame; it counts
+  until its division (`start_time <= t < division_time`), as the code always did.
+
 ## [0.4.0] - 2026-08-27
 
 ### Added

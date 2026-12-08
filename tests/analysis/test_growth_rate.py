@@ -251,3 +251,195 @@ class TestReviewRegressions(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestCellGrowthRates(unittest.TestCase):
+    """compute_cell_growth_rates on synthetic exponentially growing cells."""
+
+    def _setup(self, noisy_label=None):
+        import networkx as nx
+
+        from acia.analysis.doubling_time import compute_doubling_times
+        from acia.base import Contour, Overlay
+        from acia.segm.local import THWCSequenceSource
+
+        # 10 min frames; mother 1 (frames 0-5) divides at frame 6 into 2 and 3,
+        # which live frames 6-11 and divide at 12 into 4..7 (frames 12-13).
+        # A cell doubling every 60 min grows at mu = ln2 / h.
+        mu = np.log(2)  # per hour
+        g = nx.DiGraph()
+        spans = {0: (0, 0), 1: (0, 5), 2: (6, 11), 3: (6, 11)}
+        for k in (4, 5, 6, 7):
+            spans[k] = (12, 13)
+        for n, (a, b) in spans.items():
+            g.add_node(n, start_frame=a, end_frame=b)
+        g.add_edges_from(
+            [(0, 1), (0, 8), (1, 2), (1, 3), (2, 4), (2, 5), (3, 6), (3, 7)]
+        )
+        g.add_node(8, start_frame=1, end_frame=13)
+
+        contours = []
+        next_id = 0
+        for n in (1, 2, 3):
+            a, b = spans[n]
+            for f in range(a, b + 1):
+                side = np.sqrt(100 * np.exp(mu * (f - a) / 6))
+                if n == noisy_label and f % 2:
+                    side *= 1.6
+                sq = [[0, 0], [side, 0], [side, side], [0, side]]
+                contours.append(Contour(sq, -1, f, next_id, n))
+                next_id += 1
+        src = THWCSequenceSource(
+            np.zeros((14, 4, 4, 1), np.uint8), frame_interval="10 min"
+        )
+        cycles = compute_doubling_times(g, src)
+        return Overlay(contours, frames=list(range(14))), cycles, src
+
+    def test_fit_matches_doubling_time_for_clean_cells(self):
+        from acia.analysis.growth_rate import compute_cell_growth_rates
+
+        overlay, cycles, src = self._setup()
+        rates = compute_cell_growth_rates(overlay, cycles, src)
+
+        self.assertEqual(sorted(rates.index), [1, 2, 3])
+        mu_fit = rates["mu_fit"].values.quantity.to("1/hour").magnitude
+        np.testing.assert_allclose(mu_fit, np.log(2), rtol=1e-6)
+        np.testing.assert_allclose(
+            rates["mu_from_dt"].values.quantity.magnitude, np.log(2), rtol=1e-6
+        )
+        self.assertTrue((rates["r2"] > 0.999).all())
+        self.assertFalse(rates["fit_outlier"].any())
+        self.assertTrue((rates["n_points"] == 6).all())
+
+    def test_noisy_cell_is_flagged(self):
+        from acia.analysis.growth_rate import compute_cell_growth_rates
+
+        overlay, cycles, src = self._setup(noisy_label=2)
+        rates = compute_cell_growth_rates(overlay, cycles, src)
+
+        # every other frame 2.56x the area: abrupt drops and jumps
+        self.assertTrue(rates.loc[2, "fit_outlier"])
+        self.assertEqual(
+            rates.loc[2, "fit_outlier_reason"], "size drop (missed division?)"
+        )
+        self.assertFalse(rates.loc[1, "fit_outlier"])
+        # without the size flags the old R² rule still works, on request
+        rates = compute_cell_growth_rates(
+            overlay, cycles, src, size_jump_ratio=None, r2_min=0.9
+        )
+        self.assertEqual(rates.loc[2, "fit_outlier_reason"], "poor fit")
+
+    def test_too_few_points(self):
+        from acia.analysis.growth_rate import compute_cell_growth_rates
+
+        overlay, cycles, src = self._setup()
+        rates = compute_cell_growth_rates(overlay, cycles, src, min_points=10)
+        self.assertTrue(rates["mu_fit"].isna().all())
+        self.assertEqual(set(rates["fit_outlier_reason"]), {"too few points"})
+
+
+class TestCellGrowthUncertainty(TestCellGrowthRates):
+    """Interval columns, precision-scaled agreement, size flags, report."""
+
+    def test_interval_columns(self):
+        from acia.analysis.growth_rate import compute_cell_growth_rates
+
+        overlay, cycles, src = self._setup()
+        rates = compute_cell_growth_rates(overlay, cycles, src)
+        h = "1/hour"
+        mu = rates["mu_fit"].values.quantity.to(h).magnitude
+        lo = rates["mu_fit_ci_lo"].values.quantity.to(h).magnitude
+        hi = rates["mu_fit_ci_hi"].values.quantity.to(h).magnitude
+        self.assertTrue(np.all(lo <= mu) and np.all(mu <= hi))
+        # DT 60 min, 10 min frames: sd = 10/sqrt(6) min -> se = ln2*sd/DT^2
+        # (cell 1 starts on frame 0, so its birth has no earlier frame; use 2, 3)
+        rates = rates.loc[[2, 3]]
+        se_dt = rates["mu_from_dt_se"].values.quantity.to(h).magnitude
+        np.testing.assert_allclose(
+            se_dt, np.log(2) * (10 / np.sqrt(6) / 60) / 1.0, rtol=1e-6
+        )
+        dt_lo = rates["mu_from_dt_lo"].values.quantity.to(h).magnitude
+        dt_hi = rates["mu_from_dt_hi"].values.quantity.to(h).magnitude
+        np.testing.assert_allclose(dt_lo, np.log(2) / (70 / 60), rtol=1e-6)
+        np.testing.assert_allclose(dt_hi, np.log(2) / (50 / 60), rtol=1e-6)
+        self.assertTrue((rates["agreement_z"] < 1e-3).all())
+        self.assertTrue(np.all(lo <= mu))
+
+    def test_disagreement_is_precision_scaled(self):
+        from acia.analysis.growth_rate import compute_cell_growth_rates
+
+        overlay, cycles, src = self._setup()
+        # pretend cell 2 divided after 120 min: ln2/DT halves, far outside the
+        # frame-timing uncertainty of a perfect fit
+        cycles = cycles.copy()
+        cycles["doubling_time"] = (
+            cycles["doubling_time"].values.quantity.to("minute").magnitude
+        )
+        cycles.attrs = {"units": {"doubling_time": "minute"}}
+        cycles.loc[2, "doubling_time"] = 120.0
+        cycles = cycles.drop(
+            columns=["doubling_time_sd", "doubling_time_lo", "doubling_time_hi"]
+        )
+        rates = compute_cell_growth_rates(overlay, cycles, src)
+        self.assertEqual(
+            rates.loc[2, "fit_outlier_reason"], "disagrees with doubling time"
+        )
+        self.assertFalse(rates.loc[1, "fit_outlier"])
+        lenient = compute_cell_growth_rates(overlay, cycles, src, agreement_z=None)
+        self.assertFalse(lenient.loc[2, "fit_outlier"])
+
+    def test_size_drop_flag_and_report(self):
+        from acia.analysis.growth_rate import (
+            FLAG_REASONS,
+            compute_cell_growth_rates,
+            flag_report,
+        )
+        from acia.base import Contour, Overlay
+
+        overlay, cycles, src = self._setup()
+        # halve cell 3 from its 4th frame on: an unseen division
+        conts = []
+        for c in overlay.contours:
+            if c.label == 3 and c.frame >= 9:
+                side = np.sqrt(c.area / 2)
+                c = Contour(
+                    [[0, 0], [side, 0], [side, side], [0, side]], -1, c.frame, c.id, 3
+                )
+            conts.append(c)
+        overlay = Overlay(conts, frames=list(range(14)))
+        rates = compute_cell_growth_rates(overlay, cycles, src)
+        self.assertEqual(
+            rates.loc[3, "fit_outlier_reason"], "size drop (missed division?)"
+        )
+        report = flag_report(rates)
+        self.assertEqual(
+            list(report["reason"][: len(FLAG_REASONS)]), list(FLAG_REASONS)
+        )
+        counts = dict(zip(report["reason"], report["n"], strict=True))
+        self.assertEqual(counts["size drop (missed division?)"], 1)
+        self.assertEqual(counts["total"], 3)
+        self.assertEqual(counts["not flagged"], 2)
+        self.assertEqual(report.attrs["flag_thresholds"]["agreement_z"], 2.0)
+
+    def test_fit_tracklet_sizes_non_dividing(self):
+        from acia.analysis.growth_rate import fit_tracklet_sizes
+        from acia.base import Contour, Overlay
+        from acia.segm.local import THWCSequenceSource
+
+        # a cell that does not grow at all over 10 frames
+        conts = [
+            Contour([[0, 0], [10, 0], [10, 10], [0, 10]], -1, f, f, 9)
+            for f in range(10)
+        ]
+        src = THWCSequenceSource(
+            np.zeros((10, 4, 4, 1), np.uint8), frame_interval="10 min"
+        )
+        sizes = fit_tracklet_sizes(Overlay(conts, frames=list(range(10))), [9], src)
+        self.assertAlmostEqual(
+            float(sizes.loc[9, "mu_fit"].to("1/hour").magnitude), 0.0, places=9
+        )
+        self.assertAlmostEqual(sizes.loc[9, "size_change"], 0.0, places=9)
+        self.assertEqual(sizes.loc[9, "n_points"], 10)
+        self.assertAlmostEqual(
+            float(sizes.loc[9, "observed"].to("minute").magnitude), 90.0
+        )

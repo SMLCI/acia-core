@@ -490,6 +490,50 @@ class Overlay:
         jointContours = self.contours + other.contours
         return Overlay(jointContours)
 
+    def select_ids(self, ids: Iterable) -> Overlay:
+        """Sub-overlay holding only the contours whose ``id`` is in ``ids``.
+
+        Typical use is syncing an overlay with a filtered property table, whose
+        index is the contour id: ``overlay.select_ids(df.index)``.
+
+        The frame axis is kept as it is -- frames whose detections were all
+        filtered away stay in ``frames()`` -- so mask stacks and videos rendered
+        from the result stay aligned with the image sequence. The time model is
+        carried over as well.
+
+        Contours are shared with this overlay, not copied: mutate a contour of
+        either and the other sees it. A tracking graph over this overlay is not
+        touched; restrict it separately (e.g. ``tracking_graph.subgraph(ids)``).
+
+        Ids are matched as-is, without dtype coercion. When ``ids`` and the
+        overlay are both non-empty but nothing matches, a warning is logged --
+        usually the ids changed type, e.g. ``"12"`` vs ``12`` after a CSV
+        round-trip.
+
+        Args:
+            ids: contour ids to keep (list, set, ``pd.Index``, ``pd.Series``, ...).
+
+        Returns:
+            Overlay: the filtered overlay.
+        """
+        keep = set(ids)
+        selected = [cont for cont in self.contours if cont.id in keep]
+
+        if keep and self.contours and not selected:
+            logging.warning(
+                "select_ids: none of the %d given ids matches a contour id -- "
+                "check the id dtype (given e.g. %r, overlay has e.g. %r)",
+                len(keep),
+                next(iter(keep)),
+                self.contours[0].id,
+            )
+
+        sub = Overlay(selected, frames=[int(f) for f in self.frames()])
+        # contours already carry their `time`, so copy the model, don't re-stamp
+        sub._timepoints = self._timepoints
+        sub._frame_interval = self._frame_interval
+        return sub
+
     def __len__(self):
         return len(self.contours)
 
@@ -842,6 +886,23 @@ class ImageSequenceSource(Iterable[BaseImage], Sized):
     def get_frame(self, frame: int) -> BaseImage:
         raise NotImplementedError()
 
+    def reader_for_frame(self, frame: int) -> tuple[ImageSequenceSource, int]:
+        """``(source, frame)`` of the innermost source that actually reads ``frame``.
+
+        A view (crop, registration, RGB) reads frame ``i`` from its ``parent``'s
+        frame ``i``, so it hands the question down; a reader answers with itself.
+        Used to close and reopen exactly the reader behind a frame that failed to
+        read (:func:`acia.io_retry.reopen_reader`).
+        """
+        parent = getattr(self, "parent", None)
+        step = getattr(parent, "reader_for_frame", None)
+        if callable(step):
+            found: tuple[ImageSequenceSource, int] = step(frame)
+            return found
+        if parent is not None and callable(getattr(parent, "get_frame", None)):
+            return parent, frame
+        return self, frame
+
     def __iter__(self) -> Iterator[BaseImage]:
         for i in range(self.size_t):
             yield self.get_frame(i)
@@ -1069,7 +1130,11 @@ class ImageSequenceSource(Iterable[BaseImage], Sized):
             arr[i] = frame
 
         return THWCSequenceSource(
-            arr, timepoints=self.timepoints, pixel_size=self.pixel_size
+            arr,
+            timepoints=self.timepoints,
+            pixel_size=self.pixel_size,
+            channel_names=getattr(self, "channel_names", None),
+            channels_acquired=presence_mask(self),
         )
 
 
@@ -1132,6 +1197,190 @@ class RotatedCropSpec:
         )
 
 
+def _channel_count(source) -> int:
+    """``source.size_c``, or frame 0's channel count for a source without it."""
+    try:
+        return int(source.size_c)
+    except NotImplementedError:
+        raw = np.asarray(source.get_frame(0).raw)
+        return int(raw.shape[-1]) if raw.ndim == 3 else 1
+
+
+def channels_present(source, frame: int) -> list[bool]:
+    """Which of ``source``'s channels were actually acquired at ``frame``.
+
+    A channel imaged only every Nth frame (e.g. fluorescence next to phase
+    contrast) reads as zeros at the other frames; a source that can tell
+    (:meth:`~acia.segm.czi_source.CZISequenceSource.channels_present`) says so
+    here. Any other source -- or a view without the method -- is taken to have
+    every channel at every frame.
+    """
+    getter = getattr(source, "channels_present", None)
+    if callable(getter):
+        return [bool(v) for v in getter(frame)]
+    return [True] * _channel_count(source)
+
+
+def presence_mask(source, size_t: int | None = None) -> np.ndarray | None:
+    """``(T, C)`` bool: which channel was acquired at which frame.
+
+    ``None`` for a source that cannot be sparse (no ``channels_present``), so the
+    per-frame walk is skipped where it could only ever answer "all of them".
+    ``size_t`` limits the walk to the first frames (default: all of them).
+    """
+    if not callable(getattr(source, "channels_present", None)):
+        return None
+    n_c = _channel_count(source)
+    n_t = int(source.size_t) if size_t is None else int(size_t)
+    mask = np.ones((n_t, n_c), dtype=bool)
+    for t in range(mask.shape[0]):
+        present = channels_present(source, t)
+        mask[t, : len(present)] = present[:n_c]
+    return mask
+
+
+def source_channel_names(source) -> list[str]:
+    """The channel names ``source`` carries, else ``ch0``, ``ch1``, ...
+
+    Names that do not match the channel count are ignored: a wrong name is worse
+    than a generic one.
+    """
+    n = _channel_count(source)
+    names = getattr(source, "channel_names", None)
+    if names and len(names) == n:
+        return unique_channel_names(names)
+    return [f"ch{i}" for i in range(n)]
+
+
+def unique_channel_names(names) -> list[str]:
+    """``names`` with repeats told apart: ``EGFP``, ``EGFP_2``, ``EGFP_3``.
+
+    Two channels sharing a name should not happen -- it usually means a
+    mislabelled channel setup -- and left alone it makes them indistinguishable
+    (one table column would overwrite the other). So a repeat is renamed by its
+    occurrence and a warning says so. Matching is case-insensitive, like
+    :func:`resolve_channel`.
+    """
+    out: list[str] = []
+    seen: dict[str, int] = {}
+    taken = {str(name).casefold() for name in names}
+    renamed = []
+    for i, name in enumerate(str(n) for n in names):
+        key = name.casefold()
+        if key not in seen:
+            seen[key] = 1
+            out.append(name)
+            continue
+        seen[key] += 1
+        new = f"{name}_{seen[key]}"
+        while new.casefold() in taken:  # never collide with a real name
+            seen[key] += 1
+            new = f"{name}_{seen[key]}"
+        taken.add(new.casefold())
+        out.append(new)
+        renamed.append(f"channel {i} {name!r} -> {new!r}")
+    if renamed:
+        warnings.warn(
+            "several channels share a name, which should not happen -- check the "
+            f"acquisition's channel setup. Renamed: {'; '.join(renamed)}.",
+            stacklevel=2,
+        )
+    return out
+
+
+def resolve_channel(channel: int | str, names: list[str]) -> int:
+    """A channel given as 0-based index or as name -> its index.
+
+    A name is matched case-insensitively against ``names`` (e.g.
+    :func:`source_channel_names`). An index is checked against their count.
+
+    Raises:
+        ValueError: on an unknown name or an out-of-range index -- the message
+            lists the channels there are.
+    """
+    n = max(1, len(names))
+    listing = ", ".join(f"{i}: {name!r}" for i, name in enumerate(names)) or "0"
+    if isinstance(channel, str):
+        wanted = channel.strip().casefold()
+        for i, name in enumerate(names):
+            if str(name).casefold() == wanted:
+                return i
+        raise ValueError(f"no channel named {channel!r}; the channels are {listing}.")
+    index = int(channel)
+    if not 0 <= index < n:
+        raise ValueError(f"channel {index} out of range; the channels are {listing}.")
+    return index
+
+
+def channel_index(source, channel: int | str) -> int:
+    """:func:`resolve_channel` against ``source``'s own channel names."""
+    return resolve_channel(channel, source_channel_names(source))
+
+
+def acquired_channels(source, *, exclude=()) -> list[int]:
+    """Indices of the channels acquired at least once, minus ``exclude``.
+
+    ``exclude`` takes indices or names (e.g. the segmentation channel). A channel
+    the source lists but never imaged -- e.g. a CZI channel that this position
+    skipped -- is left out, so an analysis reports only channels with data.
+    """
+    names = source_channel_names(source)
+    items = exclude if isinstance(exclude, list | tuple | set) else [exclude]
+    skip = {resolve_channel(item, names) for item in items}
+    mask = presence_mask(source)
+    ever: list[bool] = (
+        [True] * len(names) if mask is None else np.any(mask, axis=0).tolist()
+    )
+    return [c for c in range(len(names)) if ever[c] and c not in skip]
+
+
+def warp_rotated_crop(raw: np.ndarray, spec: RotatedCropSpec) -> np.ndarray:
+    """Straighten one frame's rotated rectangle into an axis-aligned crop.
+
+    The frame-level half of :class:`RotatedCropSequenceSource`, factored out so a
+    caller that already holds a decoded frame (e.g. a frames-outer export pass
+    cropping one frame for several ROIs) can reuse the exact same warp instead of
+    going back through the lazy view -- there is one implementation of this
+    matrix, just as there is one :func:`acia.registration.apply_correction`.
+
+    A rotated rectangle that extends past the image bounds is filled with a zero
+    border (no crash). Frames are interpolated with ``INTER_LINEAR``; this crops
+    intensity images, not label/mask images (linear interpolation would blend
+    label ids).
+
+    Args:
+        raw: One frame, grayscale ``(H, W)`` or multi-channel ``(H, W, C)``.
+        spec: The rotated rectangle to straighten.
+
+    Returns:
+        np.ndarray: The crop, ``(h, w)`` for a 2D input and ``(h, w, C)``
+            otherwise, with ``(w, h) == spec.size``.
+    """
+    cx, cy = spec.center
+    w, h = spec.size
+    M = cv2.getRotationMatrix2D((cx, cy), spec.angle, 1.0)
+    M[0, 2] += w / 2 - cx
+    M[1, 2] += h / 2 - cy
+
+    if raw.ndim == 2:
+        # grayscale (H, W): warpAffine handles directly
+        return cv2.warpAffine(raw, M, (w, h), flags=cv2.INTER_LINEAR)
+
+    if raw.shape[2] <= 4:
+        # up to 4 channels: warpAffine handles directly, but it collapses a
+        # trailing singleton channel -- restore the (H, W, C) axis so a
+        # (H, W, 1) parent does not silently become a 2D frame.
+        out = cv2.warpAffine(raw, M, (w, h), flags=cv2.INTER_LINEAR)
+        return out if out.ndim == 3 else out[..., None]
+
+    # cv2.warpAffine only supports <= 4 channels: warp per-channel and re-stack
+    channels = [
+        cv2.warpAffine(raw[..., c], M, (w, h), flags=cv2.INTER_LINEAR)
+        for c in range(raw.shape[2])
+    ]
+    return np.stack(channels, axis=-1)
+
+
 class RotatedCropSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
     """A lazy rotated-rectangle crop view over a parent sequence.
 
@@ -1157,29 +1406,7 @@ class RotatedCropSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         self.spec = spec
 
     def _warp(self, raw: np.ndarray) -> np.ndarray:
-        cx, cy = self.spec.center
-        w, h = self.spec.size
-        M = cv2.getRotationMatrix2D((cx, cy), self.spec.angle, 1.0)
-        M[0, 2] += w / 2 - cx
-        M[1, 2] += h / 2 - cy
-
-        if raw.ndim == 2:
-            # grayscale (H, W): warpAffine handles directly
-            return cv2.warpAffine(raw, M, (w, h), flags=cv2.INTER_LINEAR)
-
-        if raw.shape[2] <= 4:
-            # up to 4 channels: warpAffine handles directly, but it collapses a
-            # trailing singleton channel -- restore the (H, W, C) axis so a
-            # (H, W, 1) parent does not silently become a 2D frame.
-            out = cv2.warpAffine(raw, M, (w, h), flags=cv2.INTER_LINEAR)
-            return out if out.ndim == 3 else out[..., None]
-
-        # cv2.warpAffine only supports <= 4 channels: warp per-channel and re-stack
-        channels = [
-            cv2.warpAffine(raw[..., c], M, (w, h), flags=cv2.INTER_LINEAR)
-            for c in range(raw.shape[2])
-        ]
-        return np.stack(channels, axis=-1)
+        return warp_rotated_crop(raw, self.spec)
 
     def get_frame(self, frame: int) -> BaseImage:
         idx = self._resolve_t_index(frame)
@@ -1205,6 +1432,14 @@ class RotatedCropSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
     @property
     def num_channels(self) -> int:
         return int(self.parent.num_channels)
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """The parent's :func:`channels_present` (a crop drops no channel)."""
+        return channels_present(self.parent, self._resolve_t_index(frame))
+
+    @property
+    def channel_names(self) -> list[str]:
+        return source_channel_names(self.parent)
 
     @property
     def timepoints(self):
@@ -1287,45 +1522,121 @@ class RegisteredSequenceSource(ImageSequenceSource):
         nearest = min(self.transforms, key=lambda stored: (abs(stored - idx), stored))
         return self.transforms[nearest]
 
-    def get_frame(self, frame: int) -> BaseImage:
-        idx = self._resolve_t_index(frame)
+    def transform_for(self, frame: int) -> FrameTransform | None:
+        """The correction this view applies to ``frame``, per ``on_missing``.
+
+        The single place the missing-transform policy lives: it resolves the
+        stored transform (or the nearest one), warns once per frame index and
+        records the index in :attr:`missing_frames`. :meth:`get_frame` uses it
+        to correct pixels; a caller that wants to *compose* the correction with
+        something else -- :meth:`spec_for`, so a crop can be taken from the
+        uncorrected frame in one warp -- asks for the transform instead, and
+        the report of what was missing comes out the same either way.
+
+        Returns:
+            FrameTransform | None: ``None`` means "use the frame as it is",
+            which is what ``on_missing='warn'`` does for a frame that has no
+            transform of its own and no neighbour to borrow from.
+
+        Raises:
+            KeyError: if the frame has no transform and ``on_missing='error'``.
+        """
+        return self._transform_for(self._resolve_t_index(frame))
+
+    def _transform_for(self, idx: int) -> FrameTransform | None:
+        """:meth:`transform_for` for an already-resolved frame index."""
         transform = self.transforms.get(idx)
+        if transform is not None:
+            return transform
+
+        first_time = idx not in self._missing
+        self._missing.add(idx)
+
+        if self.on_missing == "error":
+            raise KeyError(
+                f"RegisteredSequenceSource: no stored correction for frame "
+                f"{idx} (on_missing='error')."
+            )
+
+        if self.on_missing == "nearest":
+            transform = self._nearest_transform(idx)
 
         if transform is None:
-            first_time = idx not in self._missing
-            self._missing.add(idx)
-
-            if self.on_missing == "error":
-                raise KeyError(
-                    f"RegisteredSequenceSource: no stored correction for frame "
-                    f"{idx} (on_missing='error')."
-                )
-
-            if self.on_missing == "nearest":
-                transform = self._nearest_transform(idx)
-
-            if transform is None:
-                if first_time:
-                    warnings.warn(
-                        f"RegisteredSequenceSource: no stored correction for "
-                        f"frame {idx}; returning it uncorrected.",
-                        stacklevel=2,
-                    )
-                return self.parent.get_frame(idx)
-
             if first_time:
                 warnings.warn(
-                    f"RegisteredSequenceSource: no stored correction for frame "
-                    f"{idx}; correcting it with the nearest available frame's "
-                    "transform instead (approximate).",
-                    stacklevel=2,
+                    f"RegisteredSequenceSource: no stored correction for "
+                    f"frame {idx}; returning it uncorrected.",
+                    stacklevel=3,
                 )
+            return None
+
+        if first_time:
+            warnings.warn(
+                f"RegisteredSequenceSource: no stored correction for frame "
+                f"{idx}; correcting it with the nearest available frame's "
+                "transform instead (approximate).",
+                stacklevel=3,
+            )
+        return transform
+
+    def spec_for(self, frame: int, spec: RotatedCropSpec) -> RotatedCropSpec:
+        """``spec``, given in this corrected view's coordinates, in ``frame``'s own.
+
+        The corrected view lives in the reference frame's coordinate system, so
+        a crop spec against it is a reference-frame rectangle. Running it back
+        through this frame's own transform says where that same rectangle sits
+        in the *uncorrected* frame -- which is what lets
+        :class:`RegisteredRotatedCropSource` take the crop straight out of the
+        raw frame, with one interpolation instead of correcting the whole frame
+        and then cropping the result.
+
+        Args:
+            frame: Frame index, resolved as everywhere else.
+            spec: The rectangle in reference-frame (corrected) coordinates.
+
+        Returns:
+            RotatedCropSpec: The same rectangle in ``frame``'s coordinates, or
+                ``spec`` unchanged where there is no correction to undo.
+        """
+        from acia.registration import apply_correction_to_spec, invert
+
+        transform = self._transform_for(self._resolve_t_index(frame))
+        if transform is None:
+            return spec
+        # The rotation pivots about the FULL frame's center, so this has to be
+        # the full frame's shape -- a crop's would silently misplace the box.
+        return apply_correction_to_spec(
+            spec, invert(transform), shape=(self.size_h, self.size_w)
+        )
+
+    def crop_rotated(self, spec: RotatedCropSpec) -> RegisteredRotatedCropSource:
+        """A rotated crop of this corrected view, taken in a single warp.
+
+        Overrides :meth:`ImageSequenceSource.crop_rotated` so that cropping a
+        corrected view does not resample twice (correct the whole frame, then
+        crop it). See :class:`RegisteredRotatedCropSource`.
+        """
+        return RegisteredRotatedCropSource(self, spec)
+
+    def get_frame(self, frame: int) -> BaseImage:
+        idx = self._resolve_t_index(frame)
+        transform = self._transform_for(idx)
+        image = self.parent.get_frame(idx)
+        if transform is None:
+            return image
 
         from acia.registration import apply_correction
 
-        raw = np.asarray(self.parent.get_frame(idx).raw)
-        corrected = apply_correction(raw, transform)
+        corrected = apply_correction(np.asarray(image.raw), transform)
         return ArrayImage(corrected, frame=idx)
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """The parent's :func:`channels_present` (a correction drops no channel)."""
+        return channels_present(self.parent, self._resolve_t_index(frame))
+
+    @property
+    def channel_names(self) -> list[str]:
+        return source_channel_names(self.parent)
 
     @property
     def size_t(self) -> int:
@@ -1354,6 +1665,39 @@ class RegisteredSequenceSource(ImageSequenceSource):
     @property
     def pixel_size(self):
         return self.parent.pixel_size
+
+
+class RegisteredRotatedCropSource(RotatedCropSequenceSource):
+    """A rotated crop of a drift-corrected view, taken in a **single** warp.
+
+    What :meth:`RegisteredSequenceSource.crop_rotated` returns. Correcting a
+    frame and then cropping the result are both affine maps, so they compose:
+    instead of resampling the whole frame onto the reference grid and resampling
+    that again into the rectangle, this maps the rectangle back into the
+    uncorrected frame's own coordinates (:meth:`RegisteredSequenceSource.spec_for`)
+    and takes it straight out of the raw frame.
+
+    Same crop, geometrically -- the composition is exact -- but one
+    interpolation instead of two, so it is both sharper and cheaper: the
+    full-frame warp disappears, which on a 2048x2048 frame is the bulk of the
+    per-frame cost. A rectangle that overhangs the frame also picks up the zero
+    border once rather than twice.
+
+    The parent read from is the corrected view's *parent* (the raw sequence); a
+    correction changes no dimension, so every size and the calibration are the
+    same either way, and the missing-transform bookkeeping still runs through
+    :meth:`RegisteredSequenceSource.transform_for`.
+    """
+
+    def __init__(self, registered: RegisteredSequenceSource, spec: RotatedCropSpec):
+        super().__init__(registered.parent, spec)
+        self.registered = registered
+
+    def get_frame(self, frame: int) -> BaseImage:
+        idx = self._resolve_t_index(frame)
+        spec = self.registered.spec_for(idx, self.spec)
+        raw = np.asarray(self.parent.get_frame(idx).raw)
+        return ArrayImage(warp_rotated_crop(raw, spec), frame=idx)
 
 
 class RGBSequenceSource(ImageSequenceSource):
@@ -1481,12 +1825,34 @@ class SlicedSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         self.spatial = spatial
         self._shape: tuple | None = None
 
+    def reader_for_frame(self, frame: int) -> tuple[ImageSequenceSource, int]:
+        """The parent's reader for the original frame index behind ``frame``."""
+        return super().reader_for_frame(self.t_indices[frame])
+
     def get_frame(self, frame: int) -> BaseImage:
         idx = self.t_indices[frame]
         frame_obj = self.parent.get_frame(idx)
         if self.spatial:
             return ArrayImage(frame_obj.raw[self.spatial], frame=frame)
         return frame_obj
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """The parent's :func:`channels_present`, mapped through this view."""
+        present = channels_present(self.parent, self.t_indices[frame])
+        if len(self.spatial) > 2:
+            # a channel key: pick the same channels out of the flags
+            return [
+                bool(v) for v in np.atleast_1d(np.asarray(present)[self.spatial[2]])
+            ]
+        return present
+
+    @property
+    def channel_names(self) -> list[str]:
+        """The parent's names, picked through a channel key if there is one."""
+        names = source_channel_names(self.parent)
+        if len(self.spatial) > 2:
+            return [str(v) for v in np.atleast_1d(np.asarray(names)[self.spatial[2]])]
+        return names
 
     @property
     def size_t(self) -> int:

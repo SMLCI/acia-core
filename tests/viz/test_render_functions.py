@@ -19,6 +19,7 @@ from acia import ureg
 from acia.base import Contour, Instance, Overlay
 from acia.segm.local import InMemorySequenceSource, THWCSequenceSource
 from acia.viz import (
+    RenderedSequenceSource,
     render_scalebar,
     render_segmentation,
     render_segmentation_mask,
@@ -183,13 +184,13 @@ class TestRenderSegmentation(unittest.TestCase):
             frame = result.get_frame(frame_idx)
             np.testing.assert_array_equal(frame.raw.shape, (100, 100, 3))
 
-    def test_rendering_with_none_overlay_raises_error(self):
-        """Render segmentation with None overlay raises AttributeError"""
+    def test_rendering_with_none_overlay_renders_plain_frames(self):
+        """Render segmentation with a None overlay renders the plain images"""
         image_source = create_test_image_source(frames=3, height=100, width=100)
 
-        # None overlay is not supported - requires valid Overlay object
-        with self.assertRaises(AttributeError):
-            render_segmentation(image_source, None)
+        result = render_segmentation(image_source, None)
+
+        self.assertEqual(len(result), 3)
 
     def test_rendering_with_custom_cell_color(self):
         """Render segmentation with custom cell color"""
@@ -228,14 +229,15 @@ class TestRenderSegmentation(unittest.TestCase):
         frame = result.get_frame(0)
         np.testing.assert_array_equal(frame.raw.shape, (100, 100, 3))
 
-    def test_rendering_with_empty_overlay_raises_error(self):
-        """Render segmentation with empty overlay raises ValueError"""
+    def test_rendering_with_empty_overlay_renders_every_frame(self):
+        """Render segmentation with an empty overlay (e.g. every cell filtered out)
+        renders one frame per image, with nothing drawn on it"""
         image_source = create_test_image_source(frames=3, height=100, width=100)
         overlay = Overlay([])
 
-        # Empty overlay is not supported - raises ValueError in numpy min operation
-        with self.assertRaises(ValueError):
-            render_segmentation(image_source, overlay)
+        result = render_segmentation(image_source, overlay)
+
+        self.assertEqual(len(result), 3)
 
     def test_output_dtype_is_uint8(self):
         """Verify output images are uint8 dtype"""
@@ -266,7 +268,7 @@ class TestRenderTracking(unittest.TestCase):
         result = render_tracking(image_source, overlay, tracking_graph)
 
         # Check that result is an InMemorySequenceSource
-        self.assertIsInstance(result, InMemorySequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
 
         # Verify output has correct number of frames and shape
         self.assertEqual(len(result), 3)
@@ -285,7 +287,7 @@ class TestRenderTracking(unittest.TestCase):
         result = render_tracking(image_source, overlay, tracking_graph)
 
         # Output should be RGB (3 channels)
-        self.assertIsInstance(result, InMemorySequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         for frame_idx in range(len(result)):
             frame = result.get_frame(frame_idx)
             np.testing.assert_array_equal(frame.raw.shape, (100, 100, 3))
@@ -298,7 +300,7 @@ class TestRenderTracking(unittest.TestCase):
 
         result = render_tracking(image_source, overlay, tracking_graph)
 
-        self.assertIsInstance(result, InMemorySequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 1)
         frame = result.get_frame(0)
         np.testing.assert_array_equal(frame.raw.shape, (100, 100, 3))
@@ -312,7 +314,7 @@ class TestRenderTracking(unittest.TestCase):
         result = render_tracking(image_source, overlay, tracking_graph)
 
         # Should handle empty graph gracefully
-        self.assertIsInstance(result, InMemorySequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_output_dtype_is_uint8(self):
@@ -345,7 +347,7 @@ class TestRenderTracking(unittest.TestCase):
 
         result = render_tracking(image_source, overlay, G)
 
-        self.assertIsInstance(result, InMemorySequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
 
@@ -910,8 +912,9 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay)
 
-        # Check that result is a THWCSequenceSource
-        self.assertIsInstance(result, THWCSequenceSource)
+        # Check that result is a lazy source that materializes to THWC
+        self.assertIsInstance(result, RenderedSequenceSource)
+        self.assertIsInstance(result.materialize(), THWCSequenceSource)
 
         # Verify output has correct number of frames and shape
         self.assertEqual(len(result), 3)
@@ -926,7 +929,7 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay, alpha=0.5)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_with_high_alpha(self):
@@ -936,7 +939,7 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay, alpha=0.95)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_with_low_alpha(self):
@@ -946,7 +949,7 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay, alpha=0.2)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_single_frame(self):
@@ -956,19 +959,20 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 1)
         frame = result.get_frame(0)
         np.testing.assert_array_equal(frame.raw.shape, (100, 100, 3))
 
-    def test_rendering_with_empty_overlay_raises_error(self):
-        """Render segmentation mask with empty overlay raises ValueError"""
+    def test_rendering_with_empty_overlay_renders_every_frame(self):
+        """Render segmentation mask with an empty overlay (e.g. every cell filtered out)
+        renders one frame per image, with nothing drawn on it"""
         image_source = create_test_image_source(frames=3, height=100, width=100)
         overlay = Overlay([])
 
-        # Empty overlay is not supported - raises ValueError in numpy min operation
-        with self.assertRaises(ValueError):
-            render_segmentation_mask(image_source, overlay)
+        result = render_segmentation_mask(image_source, overlay)
+
+        self.assertEqual(len(result), 3)
 
     def test_output_dtype_is_uint8(self):
         """Verify output images are uint8 dtype"""
@@ -990,7 +994,7 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
         for frame_idx in range(len(result)):
             frame = result.get_frame(frame_idx)
@@ -1003,7 +1007,7 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_single_instance_per_frame(self):
@@ -1013,7 +1017,7 @@ class TestRenderSegmentationMask(unittest.TestCase):
 
         result = render_segmentation_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_output_preserves_image_dimensions(self):
@@ -1064,8 +1068,9 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay)
 
-        # Check that result is a THWCSequenceSource
-        self.assertIsInstance(result, THWCSequenceSource)
+        # Check that result is a lazy source that materializes to THWC
+        self.assertIsInstance(result, RenderedSequenceSource)
+        self.assertIsInstance(result.materialize(), THWCSequenceSource)
 
         # Verify output has correct number of frames and shape
         self.assertEqual(len(result), 3)
@@ -1167,7 +1172,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay, alpha=0.5)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_with_high_alpha(self):
@@ -1177,7 +1182,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay, alpha=0.95)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_with_low_alpha(self):
@@ -1187,7 +1192,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay, alpha=0.2)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_with_show_label_numbers(self):
@@ -1197,7 +1202,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay, show_label_numbers=True)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_single_frame(self):
@@ -1207,19 +1212,20 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 1)
         frame = result.get_frame(0)
         np.testing.assert_array_equal(frame.raw.shape, (100, 100, 3))
 
-    def test_rendering_with_empty_overlay_raises_error(self):
-        """Render tracking mask with empty overlay raises ValueError"""
+    def test_rendering_with_empty_overlay_renders_every_frame(self):
+        """Render tracking mask with an empty overlay (e.g. every cell filtered out)
+        renders one frame per image, with nothing drawn on it"""
         image_source = create_test_image_source(frames=3, height=100, width=100)
         overlay = Overlay([])
 
-        # Empty overlay is not supported - raises ValueError in numpy min operation
-        with self.assertRaises(ValueError):
-            render_tracking_mask(image_source, overlay)
+        result = render_tracking_mask(image_source, overlay)
+
+        self.assertEqual(len(result), 3)
 
     def test_output_dtype_is_uint8(self):
         """Verify output images are uint8 dtype"""
@@ -1241,7 +1247,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
         for frame_idx in range(len(result)):
             frame = result.get_frame(frame_idx)
@@ -1254,7 +1260,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_rendering_single_instance_per_frame(self):
@@ -1264,7 +1270,7 @@ class TestRenderTrackingMask(unittest.TestCase):
 
         result = render_tracking_mask(image_source, overlay)
 
-        self.assertIsInstance(result, THWCSequenceSource)
+        self.assertIsInstance(result, RenderedSequenceSource)
         self.assertEqual(len(result), 3)
 
     def test_output_preserves_image_dimensions(self):

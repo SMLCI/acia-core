@@ -17,6 +17,8 @@ axis, the exact analogue of ND2's ``P``.
 
 from __future__ import annotations
 
+import contextlib
+
 import numpy as np
 
 from acia import Q_
@@ -87,6 +89,9 @@ class CZISequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         self._dims: str = ""
         self._sizes: dict[str, int] | None = None
         self._scene_names: dict[int, str | None] = {}
+        # frame -> which channels it had, noted as frames are read, so
+        # channels_present() after a read costs no further file access
+        self._present: dict[int, list[bool]] = {}
 
     # --- lazy reader / metadata ------------------------------------------------
 
@@ -323,7 +328,151 @@ class CZISequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         constraints = self._build_constraints(frame)
         data, shape = self._reader.read_image(**constraints)
         plane = self._arrange_plane(np.asarray(data), shape)
+        if plane.shape[-1] != self.size_c:
+            # A channel imaged only every Nth frame (fluorescence next to
+            # phase contrast) has no subblock at the other timepoints, and
+            # read_image then returns only the channels that exist -- so the
+            # channel count would change from frame to frame. Every consumer
+            # relies on (H, W, size_c), so read per channel and fill the
+            # channels that were not acquired here with zeros.
+            plane, present = self._read_per_channel(frame, plane.dtype)
+        else:
+            present = [True] * plane.shape[-1]
+        self._present[frame] = present
         return LocalImage(plane, frame=frame)
+
+    def channels_present(self, frame: int) -> list[bool]:
+        """Which channels were actually acquired at ``frame``.
+
+        A channel that is imaged only every Nth frame has no data at the other
+        timepoints; :meth:`get_frame` returns zeros for it there. This tells the
+        two apart, from subblock metadata only (no pixels are read).
+        """
+        self._ensure_reader()
+        if not 0 <= frame < self.size_t:
+            raise IndexError(f"frame {frame} out of range for size_t={self.size_t}")
+        if "C" not in self._dims:
+            return [True]
+        if frame not in self._present:
+            self._present[frame] = [
+                self._has_subblock(frame, c) for c in range(self.size_c)
+            ]
+        return list(self._present[frame])
+
+    def _has_subblock(self, frame: int, channel: int) -> bool:
+        """Whether the file holds a subblock for ``(position, frame, channel)``."""
+        assert self._reader is not None
+        constraints = self._build_constraints(frame)
+        constraints["C"] = channel
+        try:
+            return bool(self._reader.read_subblock_metadata(**constraints))
+        except Exception:  # noqa: BLE001 - libCZI raises for absent coordinates
+            return False
+
+    def _read_per_channel(self, frame: int, dtype) -> tuple[np.ndarray, list[bool]]:
+        """Read ``frame`` one channel at a time; absent channels become zeros.
+
+        Returns the ``(H, W, size_c)`` plane and which channels had data.
+        """
+        assert self._reader is not None
+        planes: list[np.ndarray | None] = []
+        for c in range(self.size_c):
+            constraints = self._build_constraints(frame)
+            constraints["C"] = c
+            plane: np.ndarray | None
+            try:
+                data, shape = self._reader.read_image(**constraints)
+                plane = self._arrange_plane(np.asarray(data), shape)
+            except Exception:
+                # Only "this channel was not acquired here" may become zeros; a
+                # read that fails for any other reason (a dropped network share)
+                # must not silently turn into a black channel.
+                if self._has_subblock(frame, c):
+                    raise
+                plane = None
+            if plane is not None and plane.size == 0:
+                plane = None
+            if plane is not None and plane.shape[-1] != 1:
+                raise ValueError(
+                    f"CZI file {self.path!r}: reading channel {c} of frame {frame} "
+                    f"returned {plane.shape[-1]} channels, expected 1."
+                )
+            planes.append(None if plane is None else plane[..., 0])
+
+        if all(p is None for p in planes):
+            raise ValueError(
+                f"CZI file {self.path!r}: no channel has data at frame {frame} "
+                f"of position {self.position}."
+            )
+        h, w = self.size_h, self.size_w
+        stacked = np.stack(
+            [np.zeros((h, w), dtype=dtype) if p is None else p for p in planes],
+            axis=-1,
+        )
+        return stacked, [p is not None for p in planes]
+
+    def stage_xy(self, frame: int) -> tuple[float, float] | None:
+        """Recorded stage XY (µm) of the image at ``(scene=position, frame)``.
+
+        Read from the subblock metadata (``StageXPosition``/``StageYPosition``;
+        no pixels), so it reports where the stage actually was -- which is how a
+        double shot is recognised (see :mod:`acia.segm.acquisition_fixes`).
+        ``None`` if unavailable.
+        """
+        self._ensure_reader()
+        assert self._reader is not None
+        if not 0 <= frame < self.size_t:
+            raise IndexError(f"frame {frame} out of range for size_t={self.size_t}")
+        constraints = self._build_constraints(frame)
+        if "C" in self._dims:
+            constraints["C"] = 0  # one channel's subblock is enough
+        try:
+            import xml.etree.ElementTree as ET
+
+            blocks = self._reader.read_subblock_metadata(**constraints)
+            if not blocks:
+                return None
+            root = ET.fromstring(blocks[0][1])
+            x_el = root.find(".//StageXPosition")
+            y_el = root.find(".//StageYPosition")
+            if x_el is None or y_el is None or not x_el.text or not y_el.text:
+                return None
+            x, y = float(x_el.text), float(y_el.text)
+            if not (np.isfinite(x) and np.isfinite(y)):
+                return None
+            return (x, y)
+        except Exception:  # noqa: BLE001 - metadata is best-effort
+            return None
+
+    def stage_xyz(self, frame: int) -> tuple[float, float, float | None] | None:
+        """Recorded stage X, Y (µm) and focus Z (µm) of ``(scene, frame)``.
+
+        Like :meth:`stage_xy`, from the subblock metadata only; Z is the
+        subblock's ``FocusPosition`` (or ``StageZPosition``) and ``None`` if the
+        file records neither. ``None`` if XY is unknown.
+        """
+        xy = self.stage_xy(frame)
+        if xy is None:
+            return None
+        z: float | None = None
+        try:
+            import xml.etree.ElementTree as ET
+
+            assert self._reader is not None
+            constraints = self._build_constraints(frame)
+            if "C" in self._dims:
+                constraints["C"] = 0
+            blocks = self._reader.read_subblock_metadata(**constraints)
+            if blocks:
+                root = ET.fromstring(blocks[0][1])
+                for tag in ("FocusPosition", "StageZPosition"):
+                    el = root.find(f".//{tag}")
+                    if el is not None and el.text and np.isfinite(float(el.text)):
+                        z = float(el.text)
+                        break
+        except Exception:  # noqa: BLE001 - metadata is best-effort
+            z = None
+        return (xy[0], xy[1], z)
 
     # --- axis-name mapping -----------------------------------------------------
 
@@ -380,7 +529,20 @@ class CZISequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         except Exception:  # noqa: BLE001 - cleanup must never raise
             pass
 
+    def close(self) -> None:
+        """Release the open CZI file handle (the source stays usable).
+
+        A :class:`~acia.segm.open.SequenceFile` caches one source per position
+        and releases them through this method, so without it a long multi-position
+        run keeps every position's handle open until the garbage collector
+        happens to get to it. Reading again simply re-opens the file.
+        """
+        reader, self._reader = self._reader, None
+        self._sizes = None
+        if reader is not None:
+            self._safe_close(reader)
+
     def __del__(self) -> None:
         """Best-effort close of the underlying CZI file handle."""
-        if self._reader is not None:
-            self._safe_close(self._reader)
+        with contextlib.suppress(Exception):
+            self.close()

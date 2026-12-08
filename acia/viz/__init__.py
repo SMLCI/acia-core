@@ -28,7 +28,7 @@ from tqdm.auto import tqdm
 
 from acia import ureg
 from acia.base import BaseImage, ImageSequenceSource, Overlay
-from acia.segm.local import InMemorySequenceSource, LocalImage, THWCSequenceSource
+from acia.segm.local import InMemorySequenceSource, LocalImage
 
 # The fast rasterisation the mask renderers are built on lives in
 # acia.segm.rasterize, shared with the tracking processors, the CTC exporters
@@ -38,9 +38,14 @@ from acia.segm.local import InMemorySequenceSource, LocalImage, THWCSequenceSour
 from acia.segm.rasterize import contour_labels as _contour_labels
 from acia.segm.rasterize import frame_label_mask as _frame_label_mask
 
+from .compose import AnnotatedSequenceSource as AnnotatedSequenceSource
 from .compose import ComposedSequenceSource as ComposedSequenceSource
+from .compose import annotate_sequence as annotate_sequence
 from .compose import compose_sequences as compose_sequences
 from .compose import label_sequence as label_sequence
+from .rendered import RenderedSequenceSource as RenderedSequenceSource
+from .tracks import render_tracks as render_tracks
+from .tracks import track_colors as track_colors
 from .utils import strfdelta
 
 # loda the deja vu sans default font
@@ -136,7 +141,7 @@ def draw_scale_bar(
             image,
             (xstart, ystart),
             (xstart + bar_pixel_width, ystart - bar_pixel_height),
-            (255, 255, 255),
+            color,
             -1,
         )
 
@@ -398,6 +403,44 @@ class VideoExporter2:
         self.close()
 
 
+def _iter_frames_with_overlay(image_source, overlay: Overlay | None, desc=None):
+    """Yield ``(image, frame_overlay)`` for every image, aligned by frame number.
+
+    The ``i``-th image is paired with the contours whose ``frame == i`` (an empty
+    :class:`Overlay` if there are none). Pairing by position -- zipping the images
+    with :meth:`Overlay.timeIterator` -- is not safe: that iterator starts at the
+    overlay's first *populated* frame, so an overlay with no cells in its first
+    ``k`` frames (e.g. after filtering) would be drawn ``k`` frames too early.
+
+    ``overlay=None`` yields ``None`` for every image. Contours on frames past the
+    last image are reported with a warning instead of being dropped silently.
+    """
+    by_frame: dict[int, list] = {}
+    if overlay is not None:
+        for cont in overlay.contours:
+            by_frame.setdefault(int(cont.frame), []).append(cont)
+
+    iterable = image_source if desc is None else tqdm(image_source, desc=desc)
+    num_images = 0
+    for i, image in enumerate(iterable):
+        num_images = i + 1
+        if overlay is None:
+            yield image, None
+        else:
+            yield image, Overlay(by_frame.get(i, []))
+
+    beyond = sorted(f for f in by_frame if f >= num_images)
+    if beyond:
+        logging.warning(
+            "The overlay has contours on %d frame(s) beyond the %d image(s) of "
+            "the source (first: frame %d); they were not rendered. Does the "
+            "segmentation belong to this image sequence?",
+            len(beyond),
+            num_images,
+            beyond[0],
+        )
+
+
 def render_segmentation(
     imageSource: ImageSequenceSource,
     overlay: Overlay,
@@ -411,19 +454,10 @@ def render_segmentation(
         cell_color: rgb color of the cell outlines
     """
 
-    if overlay is None:
-        # when we have no rois -> create iterator that always returns None
-        def always_none():
-            while True:
-                yield None
-
-        overlay = iter(always_none())
-
     images = []
 
-    for image, frame_overlay in tqdm(
-        zip(imageSource, overlay.timeIterator(), strict=False),
-        desc="Render cell segmentation...",
+    for image, frame_overlay in _iter_frames_with_overlay(
+        imageSource, overlay, desc="Render cell segmentation..."
     ):
         # extract the numpy image
         if isinstance(image, BaseImage):
@@ -477,19 +511,10 @@ def render_cell_centers(
         ImageSequenceSource: The rendered image sequence
     """
 
-    if overlay is None:
-        # when we have no rois -> create iterator that always returns None
-        def always_none():
-            while True:
-                yield None
-
-        overlay = iter(always_none())
-
     images = []
 
-    for image, frame_overlay in tqdm(
-        zip(image_source, overlay.timeIterator(), strict=False),
-        desc="Render cell centers...",
+    for image, frame_overlay in _iter_frames_with_overlay(
+        image_source, overlay, desc="Render cell centers..."
     ):
         # extract the numpy image
         if isinstance(image, BaseImage):
@@ -524,7 +549,7 @@ def render_tracking(
     image_source: ImageSequenceSource,
     overlay: Overlay,
     tracking_graph: nx.DiGraph,
-) -> ImageSequenceSource:
+) -> RenderedSequenceSource:
     """Render the tracking to an image source
 
     Args:
@@ -533,10 +558,8 @@ def render_tracking(
         tracking_graph (nx.DiGraph): the tracking graph where every cell detection is a node in the graph.
 
     Returns:
-        ImageSequenceSource: Rendered image source
+        RenderedSequenceSource: lazy TxHxWx3 sequence, frames drawn on access
     """
-
-    images = []
 
     # Centers are constant, but deriving one is expensive (a shapely centroid
     # for Contour, a full-frame mask pass for Instance) and the draw loop below
@@ -548,16 +571,10 @@ def render_tracking(
 
     # marker colors
     line_color = (255, 0, 0)  # rgb: red
-    division_color = (0, 0, 255)  # bgr: blue
+    division_color = (0, 0, 255)  # rgb: blue (frames are RGB here)
     marker_color = (203, 192, 255)
 
-    for image, frame_overlay in zip(
-        tqdm(image_source, desc="Render cell tracking paths..."),
-        overlay.timeIterator(),
-        strict=False,
-    ):
-        raw = image.raw
-
+    def draw_frame(raw: np.ndarray, contours: list) -> np.ndarray:
         if raw.ndim != 2 and (raw.ndim != 3 or raw.shape[2] not in (1, 3)):
             logging.warning(
                 "Your images are in the wrong shape! The shape of an image is %s but we need (height, width, 3)! This is likely to cause an error!",
@@ -568,7 +585,7 @@ def render_tracking(
 
         # Draw order is kept cell-by-cell (rather than batched per color) so
         # that overlapping tracks stack exactly as they did before.
-        for cont in frame_overlay:
+        for cont in contours:
             if cont.id not in tracking_graph.nodes:
                 continue
 
@@ -609,62 +626,211 @@ def render_tracking(
                         thickness=1,
                     )
 
-        images.append(np_image)
+        return np_image
 
-    return InMemorySequenceSource(images)
+    return RenderedSequenceSource(image_source, overlay, draw_frame)
+
+
+#: Codecs tried, in order, when ``render_video(codec=None)`` encodes with PyAV.
+#: H.264 rather than HEVC/AV1 because every browser plays it (the inline
+#: notebook preview); the GPU encoder first, then the CPU one.
+_AUTO_CODECS = ("h264_nvenc", "libx264")
+
+#: Per-codec encoder options for the PyAV path. The NVENC entry asks for
+#: constant quality (``cq``) instead of NVENC's default fixed bitrate, which
+#: is far too low for large microscopy frames and visibly blocky.
+_PYAV_CODEC_OPTIONS: dict[str, dict[str, str]] = {
+    "h264_nvenc": {"preset": "p4", "rc": "vbr", "cq": "23", "b": "0"},
+    "hevc_nvenc": {"preset": "p4", "rc": "vbr", "cq": "25", "b": "0"},
+    "av1_nvenc": {"preset": "p4", "rc": "vbr", "cq": "30", "b": "0"},
+    "libx264": {"preset": "veryfast", "crf": "23"},
+}
+
+
+def _video_frame(image: np.ndarray) -> np.ndarray:
+    """Normalize one frame to contiguous ``(H, W, 3)`` uint8 RGB."""
+    if image.ndim == 2:
+        image = np.stack((image,) * 3, axis=-1)
+    if image.ndim != 3 or image.shape[2] != 3:
+        logging.warning(
+            "Your images are in the wrong shape! The shape of an image is %s but we need (height, width, 3)! This is likely to cause an error!",
+            image.shape,
+        )
+    if image.dtype != np.uint8:
+        # same conversion imageio's ffmpeg writer applies in append_data
+        from imageio.core.util import image_as_uint
+
+        image = image_as_uint(image, bitdepth=8)
+    return np.ascontiguousarray(image)
+
+
+def _open_pyav_stream(filename, codec, width, height, framerate, pixelformat):
+    """Open an output container + video stream; raise if the encoder can't start.
+
+    The codec context is opened eagerly so that an encoder which is present but
+    unusable here (NVENC without a GPU, a frame larger than the hardware limit,
+    no free encoder session) fails *now*, while the caller can still fall back,
+    instead of on the first frame.
+    """
+    import av
+
+    container = av.open(filename, mode="w", options={"movflags": "+faststart"})
+    try:
+        stream = container.add_stream(codec, rate=framerate)
+        stream.width = width
+        stream.height = height
+        stream.pix_fmt = pixelformat
+        stream.options = dict(_PYAV_CODEC_OPTIONS.get(codec, {}))
+        stream.codec_context.open()
+    except Exception:
+        container.close()
+        raise
+    return container, stream
+
+
+def _render_video_pyav(
+    image_source, filename, framerate, codec, pixelformat, macro_block_size
+) -> str:
+    """Encode with PyAV (in-process libav*, no ffmpeg subprocess or pipe).
+
+    Returns the codec that was actually used.
+    """
+    import av
+
+    frames = iter(tqdm(image_source, desc="Encoding video..."))
+    try:
+        first = _video_frame(next(frames).raw)
+    except StopIteration:
+        raise ValueError("render_video: the image source has no frames") from None
+
+    height, width = first.shape[:2]
+    # Pad (never stretch) up to a multiple of macro_block_size: yuv420p needs
+    # even dimensions, and black edge pixels are less misleading than resampled
+    # data in a scientific video.
+    mbs = max(1, int(macro_block_size))
+    pad_h, pad_w = (-height) % mbs, (-width) % mbs
+
+    def padded(image: np.ndarray) -> np.ndarray:
+        if pad_h or pad_w:
+            image = np.pad(image, ((0, pad_h), (0, pad_w), (0, 0)))
+        return image
+
+    candidates = [codec] if codec else list(_AUTO_CODECS)
+    available = av.codecs_available
+    errors = []
+    for candidate in candidates:
+        if candidate not in available:
+            errors.append(f"{candidate}: not in this PyAV/FFmpeg build")
+            continue
+        try:
+            container, stream = _open_pyav_stream(
+                filename,
+                candidate,
+                width + pad_w,
+                height + pad_h,
+                framerate,
+                pixelformat,
+            )
+            break
+        except Exception as exc:  # noqa: BLE001 -- any failure means "try the next one"
+            errors.append(f"{candidate}: {exc}")
+    else:
+        raise RuntimeError("render_video: no usable encoder -- " + "; ".join(errors))
+
+    if errors:
+        logging.info(
+            "render_video: using %s (skipped %s)", candidate, "; ".join(errors)
+        )
+
+    with container:
+        for image in (first, *(_video_frame(im.raw) for im in frames)):
+            frame = av.VideoFrame.from_ndarray(padded(image), format="rgb24")
+            for packet in stream.encode(frame):
+                container.mux(packet)
+        for packet in stream.encode():  # flush
+            container.mux(packet)
+    return str(candidate)
 
 
 def render_video(
     image_source: ImageSequenceSource,
     filename: str,
     framerate: int = 10,
-    codec: str = "libx264",
+    codec: str | None = None,
     pixelformat: str = "yuv420p",
     macro_block_size: int = 2,
     ffmpeg_params: list[str] | None = None,
+    backend: str = "auto",
 ) -> None:
     """Render video
+
+    Two encoding backends:
+
+    * **PyAV** (``pip install acia[video]``) encodes in-process through libav*.
+      With ``codec=None`` it uses the GPU encoder (``h264_nvenc``) when the
+      installed FFmpeg has it and it actually opens here, else ``libx264``.
+      Note the PyAV *wheels* on PyPI bundle an FFmpeg without NVENC; build
+      PyAV from source (``pip install --no-binary av av``) against an
+      NVENC-enabled FFmpeg to get the GPU path.
+    * **imageio** pipes raw frames into an ``ffmpeg`` subprocess (the previous
+      behavior, and the fallback when PyAV is not installed).
 
     Args:
         image_source (ImageSequenceSource): sequence of images
         filename (str): video filename
         framerate (int): framerate of the video
-        codec (str): the codec for video encoding
+        codec (str | None): the codec for video encoding. ``None`` picks
+            automatically (see above; ``libx264`` on the imageio backend).
         pixelformat (str): output pixel format. "yuv420p" is required by most
             browsers/players (e.g. Firefox rejects other chroma subsampling).
         macro_block_size (int): frame dimensions are padded up to a multiple of
             this value. imageio's own default of 16 stretches typical
             (already-even) frame sizes noticeably; 2 is the minimum yuv420p
-            allows and avoids that visible distortion.
+            allows and avoids that visible distortion. (The PyAV backend pads
+            with black instead of stretching.)
         ffmpeg_params (list[str] | None): extra output ffmpeg arguments, applied
             in addition to "-movflags +faststart" (which moves the moov atom to
             the front of the file so it plays back in browsers instead of
-            failing to load).
+            failing to load). These are ffmpeg *command-line* arguments, so
+            passing them selects the imageio backend.
+        backend (str): ``"auto"`` (PyAV if installed and no ``ffmpeg_params``,
+            else imageio), ``"pyav"`` or ``"imageio"``.
     """
+    if backend not in ("auto", "pyav", "imageio"):
+        raise ValueError(
+            f"backend must be 'auto', 'pyav' or 'imageio', got {backend!r}"
+        )
+
+    use_pyav = backend == "pyav"
+    if backend == "auto" and ffmpeg_params is None:
+        try:
+            import av  # noqa: F401
+
+            use_pyav = True
+        except ImportError:
+            pass
+
+    if use_pyav:
+        if ffmpeg_params is not None:
+            raise ValueError(
+                "ffmpeg_params needs the imageio backend (backend='imageio')"
+            )
+        _render_video_pyav(
+            image_source, filename, framerate, codec, pixelformat, macro_block_size
+        )
+        return
 
     with iio.get_writer(
         filename,
         fps=framerate,
-        codec=codec,
+        codec=codec or "libx264",
         pixelformat=pixelformat,
         macro_block_size=macro_block_size,
         output_params=["-movflags", "+faststart"],
         ffmpeg_params=ffmpeg_params,
     ) as writer:
         for im in tqdm(image_source, desc="Encoding video..."):
-            image = im.raw
-
-            if len(image.shape) == 2:
-                # convert to grayscale if needed
-                image = np.stack((image,) * 3, axis=-1)
-
-            if len(image.shape) != 3 or image.shape[2] != 3:
-                logging.warning(
-                    "Your images are in the wrong shape! The shape of an image is %s but we need (height, width, 3)! This is likely to cause an error!",
-                    image.shape,
-                )
-
-            writer.append_data(image)  # type: ignore[attr-defined]
+            writer.append_data(_video_frame(im.raw))  # type: ignore[attr-defined]
 
 
 def render_scalebar(
@@ -779,7 +945,7 @@ def render_scalebar(
             image,
             (xstart, ystart),
             (xstart + bar_pixel_width, ystart - bar_pixel_height),
-            (255, 255, 255),
+            color,
             -1,
         )
 
@@ -886,7 +1052,9 @@ def render_time(
 
         if background_color:
             # get size of text
-            left, top, right, bottom = draw.textbbox(xy_position, time_text, font=font)
+            left, top, right, bottom = draw.textbbox(
+                (xstart, ystart), time_text, font=font
+            )
 
             text_width = right - left
             text_height = bottom - top
@@ -909,7 +1077,7 @@ def render_time(
             draw = ImageDraw.Draw(pil_image)
 
         # draw on image
-        draw.text(xy_position, time_text, fill=color, font=font)
+        draw.text((xstart, ystart), time_text, fill=color, font=font)
 
         # convert PIL image back to numpy
         image = np.array(pil_image)
@@ -970,12 +1138,17 @@ def _to_uint8_rgb(image: np.ndarray) -> np.ndarray:
     with cv2, which mutates in place, so it must never alias the source data.
 
     Args:
-        image (np.ndarray): frame in HxW, HxWx1 or HxWx3 layout (uint8/uint16/float).
+        image (np.ndarray): frame in HxW or HxWxC layout (uint8/uint16/float).
+            A frame with a channel count other than 1 or 3 (e.g. phase +
+            fluorescence) is shown by its first channel; pass ``source.to_rgb()``
+            to pick another channel or a color composite.
 
     Returns:
         np.ndarray: HxWx3 uint8 copy of the frame.
     """
     im = image
+    if im.ndim == 3 and im.shape[2] not in (1, 3):
+        im = im[:, :, 0]
 
     # Convert image to uint8 if necessary
     if im.dtype == np.uint16:
@@ -1022,6 +1195,42 @@ def _blend_overlay(
     return result
 
 
+def _draw_label_contours(
+    image: np.ndarray,
+    label_mask: np.ndarray,
+    color: tuple[int, int, int] | None,
+    thickness: int = 1,
+) -> np.ndarray:
+    """Draw each instance's outline onto ``image`` (in place, also returned).
+
+    Outline pixels are the foreground pixels whose 4-neighbour carries another
+    label -- the background or a *different* cell -- so two touching cells get a
+    separating line even when their fill colors are alike or dark. Outlines are
+    drawn inside the cells (``thickness`` > 1 grows them inwards), never into the
+    background. ``color=None`` draws nothing.
+    """
+    if color is None or thickness < 1:
+        return image
+
+    lm = label_mask
+    edge = np.zeros(lm.shape, dtype=bool)
+    edge[:-1] |= lm[:-1] != lm[1:]
+    edge[1:] |= lm[1:] != lm[:-1]
+    edge[:, :-1] |= lm[:, :-1] != lm[:, 1:]
+    edge[:, 1:] |= lm[:, 1:] != lm[:, :-1]
+    foreground = lm != 0
+    edge &= foreground
+
+    if thickness > 1:
+        edge = cv2.dilate(
+            edge.astype(np.uint8), np.ones((3, 3), np.uint8), iterations=thickness - 1
+        ).astype(bool)
+        edge &= foreground
+
+    image[edge] = color
+    return image
+
+
 def get_mask(self, height, width, binary_mask=True) -> np.ndarray:
     """
     Turn the individual overlays into masks. For every time point we create a mask of all contours.
@@ -1040,7 +1249,13 @@ def get_mask(self, height, width, binary_mask=True) -> np.ndarray:
 
 
 def render_overlay_frame(
-    image: np.ndarray, overlay: Overlay, frame_idx: int, alpha: float = 0.8
+    image: np.ndarray,
+    overlay: Overlay,
+    frame_idx: int,
+    alpha: float = 0.8,
+    *,
+    contour_color: tuple[int, int, int] | None = None,
+    contour_thickness: int = 1,
 ) -> np.ndarray:
     """Render segmentation overlay on a single frame image with alpha blending.
 
@@ -1055,6 +1270,11 @@ def render_overlay_frame(
         frame_idx (int): Frame index for reference (not directly used, for compatibility).
         alpha (float, optional): Alpha blending weight for the original image.
             Default 0.8 means 80% original image, 20% overlay. Valid range: 0.0-1.0.
+        contour_color: ``(r, g, b)`` color of the cell outlines drawn on top of
+            the colored masks (e.g. ``(0, 0, 0)`` for black), which keeps
+            neighbouring cells apart when their fill colors are similar or dark.
+            ``None`` (default) draws no outlines.
+        contour_thickness: outline width in pixels (grows into the cell).
 
     Returns:
         np.ndarray: Blended image with overlay applied, dtype uint8, shape HxWx3 (RGB).
@@ -1076,7 +1296,8 @@ def render_overlay_frame(
 
     # Alpha blend the colored mask onto the image, foreground pixels only.
     # alpha controls the mix: higher alpha = more original image, lower = more overlay
-    return _blend_overlay(im, colored_mask, label_mask, alpha)
+    blended = _blend_overlay(im, colored_mask, label_mask, alpha)
+    return _draw_label_contours(blended, label_mask, contour_color, contour_thickness)
 
 
 def render_segmentation_mask(
@@ -1088,7 +1309,9 @@ def render_segmentation_mask(
     palette: dict | None = None,
     cmap: str = "viridis",
     default_color: tuple[int, int, int] = (120, 120, 120),
-) -> THWCSequenceSource:
+    contour_color: tuple[int, int, int] | None = None,
+    contour_thickness: int = 1,
+) -> RenderedSequenceSource:
     """Render cell segmentation masks, colored randomly (default) or from a table.
 
     Args:
@@ -1110,9 +1333,15 @@ def render_segmentation_mask(
             ``colors`` (its keys double as the color legend).
         cmap: matplotlib colormap name used for numeric ``colors``.
         default_color: color for cells absent from ``colors`` (or with ``NaN``).
+        contour_color: ``(r, g, b)`` color of the cell outlines drawn on top of
+            the colored masks (e.g. ``(0, 0, 0)`` for black), which keeps
+            neighbouring cells apart when their fill colors are similar or dark.
+            ``None`` (default) draws no outlines.
+        contour_thickness: outline width in pixels (grows into the cell).
 
     Returns:
-        THWCSequenceSource: TxHxWx3 sequence
+        RenderedSequenceSource: lazy TxHxWx3 sequence, frames drawn on access
+            (``.materialize()`` renders all of it into memory)
     """
     id_to_rgb = None
     if colors is not None:
@@ -1120,19 +1349,11 @@ def render_segmentation_mask(
             _as_id_value_dict(colors), palette, cmap, default_color
         )
 
-    return_images = []
-
-    for im, ov in zip(
-        tqdm(source, desc="Render segmentation masks..."),
-        overlay.time_iterator(),
-        strict=False,
-    ):
-        raw = im.raw
+    def draw_frame(raw: np.ndarray, contours: list) -> np.ndarray:
         height, width = raw.shape[:2]
         image = _to_uint8_rgb(raw)
 
-        conts = list(ov)
-        label_mask = _frame_label_mask(conts, height, width, enumerate_fallback=True)
+        label_mask = _frame_label_mask(contours, height, width, enumerate_fallback=True)
 
         if id_to_rgb is None:
             # random per-instance colors (original behaviour)
@@ -1140,16 +1361,18 @@ def render_segmentation_mask(
         else:
             # drive the color LUT from the table: each contour's rasterized label
             # -> the color looked up for that contour's id
-            labels = _contour_labels(conts, enumerate_fallback=True)
+            labels = _contour_labels(contours, enumerate_fallback=True)
             lut = np.zeros((int(label_mask.max()) + 1, 3), dtype=np.uint8)
-            for cont, lbl in zip(conts, labels, strict=False):
+            for cont, lbl in zip(contours, labels, strict=False):
                 lut[lbl] = id_to_rgb.get(cont.id, default_color)
             colored_mask = colorize_instance_mask(label_mask, color_lut=lut)
 
-        return_images.append(_blend_overlay(image, colored_mask, label_mask, alpha))
+        blended = _blend_overlay(image, colored_mask, label_mask, alpha)
+        return _draw_label_contours(
+            blended, label_mask, contour_color, contour_thickness
+        )
 
-    # return the new time-lapse
-    return THWCSequenceSource(np.stack(return_images, axis=0))
+    return RenderedSequenceSource(source, overlay, draw_frame)
 
 
 def _as_id_value_dict(values) -> dict:
@@ -1225,19 +1448,26 @@ def render_tracking_mask(
     alpha=0.8,
     show_label_numbers=False,
     seed=42,
-) -> THWCSequenceSource:
+    *,
+    contour_color: tuple[int, int, int] | None = None,
+    contour_thickness: int = 1,
+) -> RenderedSequenceSource:
     """Render tracking and use the label colors for the masks
 
     Args:
         source (ImageSequenceSource): the time-lapse sequence source
         overlay (Overlay): the corresponding overlay. WARNING: all instances need to be based on masks!
         alpha (float, optional): The opacity of the masked image. Defaults to 0.8.
+        contour_color: ``(r, g, b)`` color of the cell outlines drawn on top of
+            the colored masks (e.g. ``(0, 0, 0)`` for black), which keeps
+            neighbouring cells apart when their fill colors are similar or dark.
+            ``None`` (default) draws no outlines.
+        contour_thickness: outline width in pixels (grows into the cell).
 
     Returns:
-        THWCSequenceSource: TxHxWx3 sequence
+        RenderedSequenceSource: lazy TxHxWx3 sequence, frames drawn on access
+            (``.materialize()`` renders all of it into memory)
     """
-    return_images = []
-
     # generate color LUT (persistent for labels). Only the label range matters
     # here, so take the max directly instead of sorting every label.
     rng = np.random.default_rng(seed)
@@ -1245,16 +1475,9 @@ def render_tracking_mask(
     color_lut = rng.integers(0, 256, size=(max_label + 1, 3), dtype=np.uint8)
     color_lut[0] = (0, 0, 0)
 
-    for im, ov in zip(
-        tqdm(source, desc="Render tracking mask..."),
-        overlay.time_iterator(),
-        strict=False,
-    ):
-        raw = im.raw
+    def draw_frame(raw: np.ndarray, contours: list) -> np.ndarray:
         h, w = raw.shape[:2]
         image = _to_uint8_rgb(raw)
-
-        contours = list(ov)
 
         # single-pass rasterization of the whole frame (see _frame_label_mask)
         label_mask = _frame_label_mask(contours, h, w)
@@ -1276,10 +1499,12 @@ def render_tracking_mask(
         # render the masks based on the labels
         colored_mask = colorize_instance_mask(label_mask, color_lut=color_lut)
 
-        return_images.append(_blend_overlay(image, colored_mask, label_mask, alpha))
+        blended = _blend_overlay(image, colored_mask, label_mask, alpha)
+        return _draw_label_contours(
+            blended, label_mask, contour_color, contour_thickness
+        )
 
-    # return the new time-lapse
-    return THWCSequenceSource(np.stack(return_images, axis=0))
+    return RenderedSequenceSource(source, overlay, draw_frame)
 
 
 ###########################################

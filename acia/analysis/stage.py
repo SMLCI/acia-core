@@ -223,6 +223,8 @@ class _StageRun:
     figures: list[dict[str, Any]] = field(default_factory=list)
     artifacts: list[str] = field(default_factory=list)
     declared_inputs: list[str] = field(default_factory=list)
+    #: the ``summary.json`` sections this run wrote (see :func:`note_summary_section`)
+    summary_sections: list[str] = field(default_factory=list)
     extra: dict[str, Any] = field(default_factory=dict)
     calibration: dict[str, Any] | None = None
     status: str = "running"
@@ -267,6 +269,123 @@ def population_id_of(path: str | Path) -> str:
     """
     path = Path(path)
     return path.name if path.is_dir() else path.stem
+
+
+def experiment_of(image_id: str | Path) -> str | None:
+    """The experiment an ROI movie belongs to, if its export folder says so.
+
+    An ROI export folder (see :func:`acia.roi_export.export_rois`) carries a
+    ``roi_export.json`` naming the experiment -- by default the raw
+    ``.nd2``/``.czi`` file's stem. ``None`` when the movie's folder has none, so
+    sources that are not ROI exports gain no ``experiment`` key.
+    """
+    from acia.roi_export import EXPORT_INFO_NAME, experiment_name
+
+    folder = Path(image_id).parent
+    if not (folder / EXPORT_INFO_NAME).is_file():
+        return None
+    return experiment_name(folder)
+
+
+def collect_roi_exports(
+    export_dirs,
+    roi_glob: str = "pos*_roi*",
+) -> list[dict[str, str]]:
+    """One ``scale()`` entry per ROI movie across one or several export folders.
+
+    Args:
+        export_dirs: an export folder, a list of them, or a ``{folder:
+            experiment_name}`` dict / list of ``(folder, experiment_name)``
+            pairs to name an experiment yourself. Unnamed folders are named by
+            :func:`acia.roi_export.experiment_name` (the raw file's stem).
+        roi_glob: which entries of a folder are ROI movies (files or
+            per-timepoint folders), sorted by name.
+
+    Returns:
+        ``[{"image_id": <path>, "experiment": <name>}, ...]`` -- pass it as
+        ``image_ids`` to :func:`acia.analysis.scale` together with
+        ``execution_naming=experiment_execution_naming``, so every ROI runs in
+        ``<experiment>/<pos001_roi001>`` and knows its experiment.
+
+    Raises:
+        ValueError: if two folders resolve to the same experiment name (their
+            ROIs would share output folders) or a folder holds no ROI.
+    """
+    from acia.roi_export import experiment_name
+
+    pairs: list[tuple[Any, Any]]
+    if isinstance(export_dirs, dict):
+        pairs = list(export_dirs.items())
+    elif isinstance(export_dirs, (str, Path)):
+        pairs = [(export_dirs, None)]
+    else:
+        pairs = [
+            (d[0], d[1]) if isinstance(d, (tuple, list)) else (d, None)
+            for d in export_dirs
+        ]
+
+    entries: list[dict[str, str]] = []
+    owner: dict[str, Path] = {}
+    for folder, name in pairs:
+        folder = Path(folder)
+        name = name or experiment_name(folder)
+        if name in owner and owner[name] != folder.resolve():
+            raise ValueError(
+                f"{folder} and {owner[name]} are both experiment {name!r}; give "
+                "one of them its own name ({folder: name})."
+            )
+        owner[name] = folder.resolve()
+        movies = sorted(p for p in folder.glob(roi_glob) if not p.name.startswith("."))
+        if not movies:
+            raise ValueError(f"No ROI matching {roi_glob!r} in {folder}.")
+        entries += [{"image_id": str(m), "experiment": name} for m in movies]
+    return entries
+
+
+def experiment_execution_naming(entry) -> str:
+    """``<experiment>/<population id>`` for a :func:`collect_roi_exports` entry."""
+    if isinstance(entry, dict):
+        experiment = entry.get("experiment")
+        population = population_id_of(entry["image_id"])
+        return f"{experiment}/{population}" if experiment else population
+    return population_id_of(entry)
+
+
+def _flat_execution_naming(entry) -> str:
+    """``<population id>`` -- the run folder without an experiment level."""
+    return population_id_of(entry["image_id"] if isinstance(entry, dict) else entry)
+
+
+def execution_naming_for(entries, experiment_subfolder: bool = False):
+    """The ``execution_naming`` for :func:`acia.analysis.scale`.
+
+    Args:
+        entries: the :func:`collect_roi_exports` entries about to be scaled.
+        experiment_subfolder: ``False`` (default) runs every ROI directly in
+            ``<output>/<posNNN_roiNNN>/`` -- the experiment is usually already
+            in the output folder's own name, so repeating it is noise. ``True``
+            adds a level, ``<output>/<experiment>/<posNNN_roiNNN>/``, needed
+            when several experiments share one output folder. Either way the
+            experiment is injected into every stage and keys every table.
+
+    Raises:
+        ValueError: if ``experiment_subfolder`` is ``False`` but two entries
+            (from different experiments) would share a run folder.
+    """
+    if experiment_subfolder:
+        return experiment_execution_naming
+    seen: dict[str, str] = {}
+    for entry in entries:
+        name = _flat_execution_naming(entry)
+        experiment = entry.get("experiment", "") if isinstance(entry, dict) else ""
+        if name in seen and seen[name] != experiment:
+            raise ValueError(
+                f"{name} exists in experiments {seen[name]!r} and {experiment!r}; "
+                "without experiment_subfolder=True their results would share one "
+                "run folder."
+            )
+        seen[name] = experiment
+    return _flat_execution_naming
 
 
 def _parse_keys(population_id: str, key_pattern: str | None) -> dict[str, Any]:
@@ -336,6 +455,141 @@ def _resolve_source(image_id: str | Path | None, output_dir: Path) -> str | Path
             stacklevel=3,
         )
     return image_id
+
+
+def _summary_name() -> str:
+    from acia.analysis.cell_cycle import SUMMARY_NAME  # noqa: PLC0415 -- import cycle
+
+    return SUMMARY_NAME
+
+
+def note_summary_section(output_dir: str | Path, section: str) -> bool:
+    """Record that the stage running on ``output_dir`` wrote ``section`` of its summary.
+
+    Called by :func:`acia.analysis.cell_cycle.update_summary`, so a notebook never
+    has to say who owns which section: the owner is the one stage context that is
+    open (built with ``stage=`` and not yet finished) on that folder. The entry's
+    ``summary_sections`` is what lets :func:`clear_stage` remove exactly that
+    stage's numbers from the shared ``summary.json``.
+
+    Returns:
+        Whether an owner was found. With none open, or several on the same folder
+        (ambiguous), nothing is recorded -- the section is then simply not
+        cleared with any stage, which is the behaviour from before ownership
+        existed.
+    """
+    target = Path(output_dir).resolve()
+    owners = []
+    for ref, run in list(_UNFINISHED.values()):
+        ctx = ref()
+        if ctx is None or run.finalized or run.stage is None:
+            continue
+        with contextlib.suppress(OSError):
+            if Path(ctx.output_dir).resolve() == target:
+                owners.append((ctx, run))
+    if len(owners) != 1:
+        return False
+    ctx, run = owners[0]
+    run.summary_sections.append(section)
+    with contextlib.suppress(Exception):
+        ctx._persist(collect_io=False)
+    return True
+
+
+def clear_stage(output_dir: str | Path, stage: str) -> list[Path]:
+    """Delete a stage's recorded outputs and drop its manifest entry.
+
+    The honest undo for a stage that failed half-way, and what
+    ``scale(on_existing="overwrite")`` does before re-running a stage: a
+    half-finished stage is otherwise skipped on every later ``"skip"`` run until
+    its traces are gone. Removing exactly what the stage recorded is more precise
+    than deleting a folder -- it also catches whatever it wrote elsewhere -- and it
+    is a no-op for a stage that never ran.
+
+    What is removed, all inside ``output_dir`` (one population):
+
+    * every output this stage recorded in ``stage_manifest.json``, **except** a
+      file or directory another stage also recorded (every stage's figures land
+      in the shared ``figures/``, and several stages write ``summary.json``) --
+      inside such a shared directory, only the files this stage named as its
+      own artifacts (``ctx.output_path``) are removed;
+    * the ``summary.json`` sections this stage wrote (``summary_sections``), unless
+      another stage wrote the same section; ``summary.json`` itself is deleted
+      only once no section is left;
+    * this stage's manifest entry.
+
+    Never touched: other stages' outputs, the source movie, anything outside
+    ``output_dir``.
+
+    Returns:
+        The paths removed (``summary.json`` is listed when sections were removed
+        from it).
+    """
+    output_dir = Path(output_dir)
+    manifest = read_manifest(output_dir)
+    entry = manifest.get("stages", {}).pop(stage, None)
+    if entry is None:
+        return []
+    others = manifest.get("stages") or {}
+    claimed = {
+        item["path"]
+        for other_entry in others.values()
+        for item in (other_entry.get("io") or {}).get("outputs", [])
+    }
+    claimed_sections = {
+        section
+        for other_entry in others.values()
+        for section in other_entry.get("summary_sections") or []
+    }
+    summary_name = _summary_name()
+
+    other_artifacts = {
+        artifact
+        for other_entry in others.values()
+        for artifact in other_entry.get("artifacts") or []
+    }
+
+    removed = []
+    for item in (entry.get("io") or {}).get("outputs", []):
+        if item["path"] == summary_name:
+            continue  # shared by design -- handled section by section below
+        target = (output_dir / item["path"]).resolve()
+        if item["path"] in claimed:
+            # a shared directory: only the files this stage named as its own
+            prefix = item["path"].rstrip("/") + "/"
+            for artifact in entry.get("artifacts") or []:
+                own = (output_dir / artifact).resolve()
+                if (
+                    artifact.startswith(prefix)
+                    and artifact not in other_artifacts
+                    and own.is_file()
+                ):
+                    own.unlink()
+                    removed.append(own)
+            continue
+        if target.is_dir():
+            shutil.rmtree(target, ignore_errors=True)
+            removed.append(target)
+        elif target.exists():
+            target.unlink()
+            removed.append(target)
+
+    sections = [
+        s for s in entry.get("summary_sections") or [] if s not in claimed_sections
+    ]
+    if sections:
+        from acia.analysis.cell_cycle import (  # noqa: PLC0415 -- import cycle
+            remove_summary_sections,
+        )
+
+        path = remove_summary_sections(output_dir, sections)
+        if path is not None:
+            removed.append(path)
+
+    path = output_dir / MANIFEST_NAME
+    if path.exists():
+        _write_manifest(path, manifest)
+    return removed
 
 
 def _warn_if_stale(output_dir: Path) -> None:
@@ -502,6 +756,7 @@ class StageContext:
         create: bool = True,
         track_io: bool = True,
         track_roots: Iterable[str | Path] = (),
+        experiment: str | None = None,
     ) -> StageContext:
         """Resolve the run context for one source.
 
@@ -536,6 +791,10 @@ class StageContext:
                 otherwise limited to the working directory, the output folder and the
                 source, without which a notebook's thousands of ``site-packages``
                 opens would drown the record.
+            experiment: which experiment this population belongs to, added to
+                :attr:`keys` (so every keyed table gets an ``experiment``
+                column). ``None`` reads it from the source's ROI export folder
+                (:func:`experiment_of`) when there is one.
         """
         output_dir = Path(output_folder)
         if create:
@@ -543,12 +802,15 @@ class StageContext:
 
         image_id = _resolve_source(image_id, output_dir)
         population_id = population_id_of(image_id)
+        if not experiment:
+            experiment = experiment_of(image_id)
 
         ctx = cls(
             image_id=str(image_id),
             output_dir=output_dir,
             population_id=population_id,
             keys={
+                **({"experiment": experiment} if experiment else {}),
                 "population_id": population_id,
                 **_parse_keys(population_id, key_pattern),
             },
@@ -940,6 +1202,8 @@ class StageContext:
             entry["error"] = run.error
         if run.declared_inputs:
             entry["declared_inputs"] = sorted(set(run.declared_inputs))
+        if run.summary_sections:
+            entry["summary_sections"] = list(dict.fromkeys(run.summary_sections))
 
         started = run.started_at or self._started_at
         if started:
@@ -1155,38 +1419,9 @@ class StageContext:
     def clear(self, stage: str) -> list[Path]:
         """Delete a stage's recorded outputs and drop its manifest entry.
 
-        The honest undo for a stage that failed half-way: ``scale(exist_skip=True)``
-        keys on the copied notebook existing, so a half-finished stage is skipped on
-        every later run until its traces are gone. Removing exactly what the stage
-        recorded is more precise than deleting a folder -- it also catches whatever
-        it wrote elsewhere -- and it is a no-op for a stage that never ran.
+        See :func:`clear_stage`, which this calls for this context's folder.
         """
-        manifest = self.manifest()
-        entry = manifest.get("stages", {}).pop(stage, None)
-        if entry is None:
-            return []
-        # a directory artifact may be shared -- every stage's figures land in
-        # figures/ -- so only a directory no other stage also claims may be removed
-        # wholesale; otherwise clearing one stage would delete another's results
-        others = {
-            item["path"]
-            for other, other_entry in (manifest.get("stages") or {}).items()
-            if other != stage
-            for item in (other_entry.get("io") or {}).get("outputs", [])
-        }
-        removed = []
-        for item in (entry.get("io") or {}).get("outputs", []):
-            target = (self.output_dir / item["path"]).resolve()
-            if target.is_dir():
-                if item["path"] in others:
-                    continue
-                shutil.rmtree(target, ignore_errors=True)
-                removed.append(target)
-            elif target.exists():
-                target.unlink()
-                removed.append(target)
-        self.manifest_path.write_text(json.dumps(manifest, indent=2))
-        return removed
+        return clear_stage(self.output_dir, stage)
 
     # -- calibration -------------------------------------------------------
 
@@ -1606,6 +1841,7 @@ _ENTRY_RESERVED = frozenset(
         "calibration",
         "error",
         "declared_inputs",
+        "summary_sections",
     }
 )
 

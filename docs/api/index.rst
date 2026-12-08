@@ -37,6 +37,7 @@ Reading image sequences
    acia.segm.folder_source
    acia.segm.nd2_source
    acia.segm.czi_source
+   acia.segm.acquisition_fixes
    acia.segm.tiff_metadata
    acia.segm.tiff_export
    acia.segm.formats
@@ -76,6 +77,7 @@ Tracking
    acia.tracking.formats
    acia.tracking.utils
    acia.tracking.output
+   acia.tracking.tracks_table
    acia.tracking.processor.trackastra
    acia.tracking.processor.ultrack
    acia.tracking.processor.laptrack
@@ -105,7 +107,9 @@ Visualization
 
    acia.viz
    acia.viz.compose
+   acia.viz.tracks
    acia.viz.utils
+   acia.napari
    acia.segm.output
 
 Preprocessing and curation
@@ -120,6 +124,7 @@ Drift correction, ROI selection and the provenance helpers.
    acia.registration
    acia.registration_persistence
    acia.selection
+   acia.roi_export
    acia.crop_capture
    acia.attribute
 
