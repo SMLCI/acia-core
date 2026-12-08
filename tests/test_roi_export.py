@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import contextlib
 import dataclasses
+import importlib.util
 import json
 import os
 import tempfile
@@ -82,6 +83,12 @@ def _manifest(seqfile, specs):
             for i, (p, c, s, label, anchor) in enumerate(specs)
         ],
     )
+
+
+#: registration inside export_rois runs through RegistrationDashboard (acia[widget])
+needs_widget = unittest.skipUnless(
+    importlib.util.find_spec("anywidget"), "needs acia[widget] (anywidget)"
+)
 
 
 class _Case(unittest.TestCase):
@@ -445,6 +452,7 @@ class TestFramesOuterPass(_ThreeRois, _Case):
                 self.assertTrue((stack[t] == _encode(0, t)).all())
 
 
+@needs_widget
 class TestFramesOuterPassRegistered(_ThreeRois, _Case):
     """Same, with drift correction in play (which needs frames to lock onto)."""
 
@@ -575,6 +583,7 @@ class TestRoiBufferBudget(_Case):
             np.testing.assert_array_equal(tifffile.imread(one), tifffile.imread(other))
 
 
+@needs_widget
 class TestBudgetWithRegistration(_Case):
     """The streamed and buffered paths must correct pixels the same way."""
 
@@ -635,6 +644,7 @@ class TestChunkFrames(_Case):
             )
 
 
+@needs_widget
 class TestMissingTransformReport(_Case):
     """The per-position "no transform" line survives the single-pass crop."""
 

@@ -13,6 +13,11 @@ from acia.tracking.filters import (
 )
 
 
+def _none_for_missing(col):
+    """The column as a list with missing values as ``None`` (pandas 3 gives NaN)."""
+    return [None if pd.isna(v) else v for v in col]
+
+
 def _cycles():
     return pd.DataFrame(
         {
@@ -26,7 +31,13 @@ def _cycles():
 def test_duration_bounds_are_inclusive_and_unit_aware():
     df = apply_tracklet_filters(_cycles(), [duration_filter("0.5 h", "120 min")])
     assert list(df["valid"]) == [False, True, True, True, False]
-    assert list(df["rejected_by"]) == ["duration", None, None, None, "duration"]
+    assert _none_for_missing(df["rejected_by"]) == [
+        "duration",
+        None,
+        None,
+        None,
+        "duration",
+    ]
 
 
 def test_first_failing_filter_is_reported_and_input_untouched():
@@ -35,7 +46,7 @@ def test_first_failing_filter_is_reported_and_input_untouched():
         cycles,
         [duration_filter(max="150 min"), TrackletFilter("r2", min=0.8)],
     )
-    assert list(df["rejected_by"]) == [None, "r2", None, "r2", "duration"]
+    assert _none_for_missing(df["rejected_by"]) == [None, "r2", None, "r2", "duration"]
     assert "valid" not in cycles.columns
 
     report = filter_report(df)

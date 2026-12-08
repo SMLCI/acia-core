@@ -30,6 +30,11 @@ from acia.analysis.results import (
 )
 
 
+def _none_for_missing(col):
+    """The column as a list with missing values as ``None`` (pandas 3 gives NaN)."""
+    return [None if pd.isna(v) else v for v in col]
+
+
 def test_parse_position_ranges():
     assert parse_position_ranges("pos001-pos003, 7, 10-11") == {1, 2, 3, 7, 10, 11}
     assert parse_position_ranges(["1-2", 5]) == {1, 2, 5}
@@ -49,11 +54,11 @@ def test_assign_conditions_nested_flat_overlap_unmapped():
         values={"low": 0.1, "high": 1.0},
         value_name="substrate",
     )
-    assert list(out["condition"]) == ["low", "high", None, "low"]
+    assert _none_for_missing(out["condition"]) == ["low", "high", None, "low"]
     assert list(out["substrate"].fillna(-1)) == [0.1, 1.0, -1, 0.1]
     assert out.attrs["unmapped"] == [("e1", 9)]
     flat = assign_conditions(df, {"a": "1-2"})
-    assert list(flat["condition"]) == ["a", "a", None, "a"]
+    assert _none_for_missing(flat["condition"]) == ["a", "a", None, "a"]
     with pytest.raises(ValueError, match="both"):
         assign_conditions(df, {"a": "1-2", "b": "2-3"})
 

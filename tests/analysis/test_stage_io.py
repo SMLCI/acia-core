@@ -697,6 +697,8 @@ def test_execution_naming_for_flat_by_default_and_refuses_collisions(tmp_path):
 
 
 def test_scale_writes_html_only_when_asked(tmp_path):
+    # the HTML export is best-effort on the optional nbconvert (acia[report])
+    pytest.importorskip("nbconvert")
     import nbformat
 
     from acia.analysis import scale
@@ -706,6 +708,12 @@ def test_scale_writes_html_only_when_asked(tmp_path):
         nbformat.v4.new_code_cell("image_id = None", metadata={"tags": ["parameters"]}),
         nbformat.v4.new_code_cell("x = 1"),
     ]
+    # like every notebook Jupyter saves; papermill >= 2.7 refuses one without it
+    nb.metadata["kernelspec"] = {
+        "name": "python3",
+        "display_name": "Python 3",
+        "language": "python",
+    }
     script = tmp_path / "stage.ipynb"
     nbformat.write(nb, script)
 
