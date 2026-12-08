@@ -41,6 +41,14 @@ from acia.analysis.stage import MANIFEST_NAME as MANIFEST_NAME
 from acia.analysis.stage import STAGE_SCHEMA as STAGE_SCHEMA
 from acia.analysis.stage import StageContext as StageContext
 from acia.analysis.stage import check_stale as check_stale
+from acia.analysis.stage import collect_roi_exports as collect_roi_exports
+from acia.analysis.stage import (
+    execution_naming_for as execution_naming_for,
+)
+from acia.analysis.stage import (
+    experiment_execution_naming as experiment_execution_naming,
+)
+from acia.analysis.stage import experiment_of as experiment_of
 from acia.analysis.stage import population_id_of as population_id_of
 from acia.analysis.stage import read_manifest as read_manifest
 from acia.analysis.stage import stage_graph as stage_graph
@@ -766,12 +774,25 @@ class PositionEx(PropertyExtractor):
 
 
 class FluorescenceEx(PropertyExtractor):
-    """Extracting fluorescence properties from image sequence and RoI detections"""
+    """Extracting fluorescence properties from image sequence and RoI detections.
+
+    One column per channel. A channel the source reports as not imaged at a
+    frame (:func:`acia.base.channels_present` -- e.g. fluorescence taken every
+    Nth frame, zero-filled in between) gets ``NaN`` there instead of a fake
+    measurement of the fill.
+
+    Args:
+        channels: channel indices or names to measure. ``None`` (default):
+            every channel the source has data for
+            (:func:`acia.base.acquired_channels`).
+        channel_names: column name per channel. ``None`` (default): the
+            source's own channel names (``ch0``, ``ch1``, ... if it has none).
+    """
 
     def __init__(
         self,
-        channels,
-        channel_names,
+        channels=None,
+        channel_names=None,
         summarize_operator=np.median,
         input_unit: UnitLike = "1",
         output_unit: UnitLike | None = "",
@@ -784,9 +805,25 @@ class FluorescenceEx(PropertyExtractor):
         self.summarize_operator = summarize_operator
         self.parallel = parallel
 
-        assert len(self.channels) == len(self.channel_names), (
-            "Number of channels and number of channel names must comply"
-        )
+        if channels is not None and channel_names is not None:
+            assert len(self.channels) == len(self.channel_names), (
+                "Number of channels and number of channel names must comply"
+            )
+
+    def resolve(self, images: ImageSequenceSource) -> tuple[list[int], list[str]]:
+        """The channel indices and column names this extractor measures on ``images``."""
+        from acia.base import acquired_channels, resolve_channel, source_channel_names
+
+        names = source_channel_names(images)
+        if self.channels is None:
+            channels = acquired_channels(images)
+        else:
+            channels = [resolve_channel(ch, names) for ch in self.channels]
+        if self.channel_names is not None:
+            columns = list(self.channel_names)
+        else:
+            columns = [names[c] for c in channels]
+        return channels, columns
 
     @staticmethod
     def extract_fluorescence(
@@ -795,6 +832,7 @@ class FluorescenceEx(PropertyExtractor):
         channels: list[int],
         channel_names: list[str],
         summarize_operator,
+        present: list[bool] | None = None,
     ):
         """Extract fluorescence information based on an overlay(segmentation) and corresponding image.
 
@@ -804,6 +842,8 @@ class FluorescenceEx(PropertyExtractor):
             channels (List[int]): list of channels (image channels) we want to investigate
             channel_names (List[str]): list of names for the channel results
             summarize_operator (_type_): summarizing operator, e.g. np.media, to compress all fluorescence values to a single one
+            present (List[bool], optional): per image channel, whether it was
+                acquired in this frame; a channel that was not gets ``NaN``.
 
         Returns:
             pd.DataFrame: pandas data frame containing columns of channel_names and the rows represent the extracted fluorescence
@@ -811,7 +851,13 @@ class FluorescenceEx(PropertyExtractor):
 
         # hoisted out of the contour loop: get_channel() was being re-run once
         # per cell per channel, decoding the same frame thousands of times
-        raw_images = [image.get_channel(channel) for channel in channels]
+        raw_images = [
+            None
+            if present is not None and not present[channel]
+            # not imaged at this frame: the plane is a fill, not a measurement
+            else image.get_channel(channel)
+            for channel in channels
+        ]
 
         data = []
 
@@ -823,6 +869,9 @@ class FluorescenceEx(PropertyExtractor):
                 # .compressed() built three frame-sized temporaries per cell per
                 # channel; contour_pixels returns the same values in the same
                 # order at O(cell) cost.
+                if raw_image is None:
+                    local_data[channel_names[ch_id]] = np.nan
+                    continue
                 values = contour_pixels(cont, raw_image)
 
                 local_data[channel_names[ch_id]] = summarize_operator(values)
@@ -835,14 +884,19 @@ class FluorescenceEx(PropertyExtractor):
             "Please make sure that the frames in your overlay fit to the frames in your image source"
         )
 
+        from acia.base import channels_present
+
+        channels, columns = self.resolve(images)
+
         def iterator(timeIterator):
             for i, overlay in enumerate(timeIterator):
                 yield (
                     overlay,
                     images.get_frame(i),
-                    self.channels,
-                    self.channel_names,
+                    channels,
+                    columns,
                     self.summarize_operator,
+                    channels_present(images, i),
                 )
 
         result: list[pd.DataFrame] = []
@@ -873,9 +927,7 @@ class FluorescenceEx(PropertyExtractor):
         # concatenate all results
         combined_result = reduce(lambda a, b: pd.concat([a, b]), result)
 
-        return combined_result, {
-            self.channel_names[i]: self.output_unit for i in range(len(self.channels))
-        }
+        return combined_result, {name: self.output_unit for name in columns}
 
 
 def default_execution_naming(source) -> str:
@@ -981,11 +1033,102 @@ def _record_failure(failed_ids: list, job: dict) -> None:
     failed_ids.append(job["image_id"])
 
 
+def _has_stale_stage(execution_folder: Path) -> bool:
+    """Whether a stage recorded under ``execution_folder`` has changed inputs.
+
+    Looks at every ``stage_manifest.json`` in the folder (the notebooks write
+    theirs to an ``output/`` subfolder) and reports ``True`` as soon as one of
+    them lists an input -- including the source movie -- whose size or mtime
+    differs from what was recorded. A folder without a manifest is not stale.
+    """
+    from acia.analysis.stage import MANIFEST_NAME, check_stale
+
+    for manifest in Path(execution_folder).glob(f"**/{MANIFEST_NAME}"):
+        stale = check_stale(manifest.parent)
+        if stale:
+            logger.warning(
+                "%s: re-running stages, %s's input %r changed since it ran.",
+                execution_folder,
+                stale[0]["stage"],
+                stale[0]["path"],
+            )
+            return True
+    return False
+
+
+#: what :func:`scale` does with a stage that already ran in an execution folder
+ON_EXISTING = ("skip", "overwrite", "error")
+
+
+def _resolve_on_existing(on_existing, exist_ok, exist_skip) -> str:
+    """Map ``on_existing`` and the deprecated ``exist_ok``/``exist_skip`` to one mode."""
+    legacy = exist_ok is not None or exist_skip is not None
+    if on_existing is not None:
+        if legacy:
+            raise TypeError(
+                "pass either on_existing or the deprecated exist_ok/exist_skip, "
+                "not both"
+            )
+        if on_existing not in ON_EXISTING:
+            raise ValueError(
+                f"on_existing must be one of {ON_EXISTING}; got {on_existing!r}"
+            )
+        return str(on_existing)
+    if not legacy:
+        return "error"
+    warnings.warn(
+        "scale(exist_ok=..., exist_skip=...) is deprecated; use "
+        "on_existing='skip' | 'overwrite' | 'error'.",
+        DeprecationWarning,
+        stacklevel=3,
+    )
+    if exist_skip:
+        return "skip"
+    return "overwrite" if exist_ok else "error"
+
+
+def _stages_run_by(
+    execution_folder: Path, notebook_name: str
+) -> list[tuple[Path, str]]:
+    """``(output_dir, stage)`` of every stage that ``notebook_name`` recorded.
+
+    A stage names itself (``stage='DoublingTime'``), not after its notebook; the
+    link is the notebook :func:`scale` ran, which the entry records under
+    ``code.notebook``.
+    """
+    from acia.analysis.stage import MANIFEST_NAME, read_manifest
+
+    found = []
+    for manifest in Path(execution_folder).glob(f"**/{MANIFEST_NAME}"):
+        stages = read_manifest(manifest.parent).get("stages") or {}
+        for stage, entry in stages.items():
+            if (entry.get("code") or {}).get("notebook") == notebook_name:
+                found.append((manifest.parent, stage))
+    return found
+
+
+def _overwrite_stage(execution_folder: Path, dst: Path) -> None:
+    """Remove everything one stage notebook left in ``execution_folder``.
+
+    The stage's recorded outputs and ``summary.json`` sections (via
+    :func:`~acia.analysis.stage.clear_stage`), then the executed copy of the
+    notebook and its HTML rendering. Nothing another stage recorded is touched.
+    """
+    from acia.analysis.stage import clear_stage
+
+    for output_dir, stage in _stages_run_by(execution_folder, dst.name):
+        removed = clear_stage(output_dir, stage)
+        logger.info(
+            "%s: cleared stage %r (%d paths)", execution_folder, stage, len(removed)
+        )
+    dst.unlink(missing_ok=True)
+    dst.with_suffix(".html").unlink(missing_ok=True)
+
+
 def _scale_execute_one(
     job,
     additional_parameters,
-    exist_ok,
-    exist_skip,
+    on_existing,
     kernel_name,
     storage_parameter_name,
     on_stage=None,
@@ -1016,7 +1159,7 @@ def _scale_execute_one(
     ``stage_progress`` is :func:`scale`'s parameter of the same name.
     """
     output_parent = Path(job["output_parent"])
-    os.makedirs(output_parent, exist_ok=exist_ok)
+    os.makedirs(output_parent, exist_ok=True)
 
     engine_name = None
     progress_key = None
@@ -1026,12 +1169,36 @@ def _scale_execute_one(
     else:
         progress_queue = None
 
+    if on_existing == "error":
+        existing = [Path(dst).name for _, dst in job["scripts"] if Path(dst).exists()]
+        if existing:
+            raise FileExistsError(
+                f"{output_parent}: {', '.join(existing)} already ran here; pass "
+                "on_existing='skip' to keep it or 'overwrite' to redo it"
+            )
+    elif on_existing == "overwrite":
+        # clear every listed stage up front, not one by one as it runs: a stage
+        # that fails would otherwise leave a later stage's old results in place,
+        # computed from inputs that no longer exist
+        for _, dst in job["scripts"]:
+            _overwrite_stage(output_parent, Path(dst))
+
+    # 'skip' keys on the notebook file existing. That is not enough: a
+    # re-exported source (same name, other ROI / registration / frames) would
+    # leave the old results in place and the next stage would draw them over
+    # the new images. So a recorded input that changed since it ran -- or a
+    # stage before it in this chain that re-ran -- forces a re-run.
+    skip = on_existing == "skip"
+    stale = skip and _has_stale_stage(output_parent)
+    rerun_rest = False
+
     executions = []
     for src, dst in job["scripts"]:
         dst = Path(dst)
-        # the notebook already exists and we should skip it
-        if dst.exists() and exist_skip:
+        # the notebook already exists, its inputs are unchanged -> skip it
+        if dst.exists() and skip and not (stale or rerun_rest):
             continue
+        rerun_rest = True
 
         if on_stage is not None:
             on_stage(dst.name)
@@ -1109,7 +1276,8 @@ def _scale_execute_one(
             # papermill writes the executed notebook back into `dst` only after it
             # returns, so this cannot be done from inside the notebook -- the last
             # cell never sees the finished document
-            _export_notebook_html(dst)
+            if job.get("export_html"):
+                _export_notebook_html(dst)
             if progress_queue is not None:
                 # papermill closes the reporter itself, but not when it fails
                 # before the notebook manager exists -- make sure the parent's
@@ -1144,14 +1312,16 @@ def scale(
     analysis_script: Path | list[Path],
     image_ids: list[int | str | dict],
     additional_parameters=None,
-    exist_ok=False,
+    exist_ok=None,
     execution_naming=None,
-    exist_skip=False,
+    exist_skip=None,
     kernel_name=None,
     parameter_name: str = "image_id",
     max_workers: int = 1,
     storage_parameter_name: str | None = "storage_folder",
     stage_progress: str = "keep",
+    export_html: bool = False,
+    on_existing: str | None = None,
 ):
     """Scale an analysis notebook to several image sources.
 
@@ -1177,11 +1347,13 @@ def scale(
         image_ids (list[int | str | dict]): image sources to scale over (ids,
             paths/URLs, or parameter dicts).
         additional_parameters (dict): Parameters to be inserted into the jupyter script
-        exist_ok (Bool): True when it is okay that the directory exists, False will throw an error when the directory exists.
+        exist_ok (Bool): deprecated, use ``on_existing``. ``exist_ok=True`` without
+            ``exist_skip`` maps to ``"overwrite"``, ``False`` to ``"error"``.
         execution_naming (Callable): maps an entry to its output folder name. By
             default :func:`default_execution_naming` is used, which dispatches on
             the entry type (id -> ``execution_<id>``, path -> file stem).
-        exist_skip (Bool): If true existing executions are skipped.
+        exist_skip (Bool): deprecated, use ``on_existing``; ``True`` maps to
+            ``"skip"``.
         kernel_name (str): specifies the notebook kernel to be used. None is the default kernel.
         parameter_name (str): name of the notebook parameter the identifier is
             injected as (ignored for ``dict`` entries, which are merged as-is).
@@ -1202,6 +1374,27 @@ def scale(
             dies only fails its own image. On a **single GPU** keep this small
             (2-3): every concurrent run loads its own model, so throughput is
             bounded by GPU memory, not CPU cores.
+        export_html (bool): also write an HTML rendering of every executed
+            notebook next to it (``<stage>.html``), readable without Jupyter.
+            Off by default: it costs time and disk per ROI and stage, and the
+            executed ``.ipynb`` holds the same content.
+        on_existing (str): what to do with a stage notebook that already ran in
+            an execution folder, decided per stage (the copied notebook is the
+            marker) and per execution folder:
+
+            * ``"skip"`` -- keep it, unless an input it recorded (the source
+              movie included) changed since it ran; once one stage of a chain
+              re-runs, every later stage in ``analysis_script`` re-runs too.
+              Resumable and incremental: append a stage and only it runs.
+            * ``"overwrite"`` -- clear and redo every stage in
+              ``analysis_script``. Clearing removes, per execution folder, what
+              that stage recorded in ``stage_manifest.json`` (its outputs, its
+              manifest entry, its ``summary.json`` sections -- see
+              :func:`acia.analysis.stage.clear_stage`) and the executed notebook
+              (and ``.html``). Stages not in ``analysis_script``, the source
+              data, and anything a different stage also recorded are kept.
+            * ``"error"`` (default) -- refuse to run in a folder where one of the
+              stages already ran (that source fails; the others still run).
         stage_progress (str): how the per-notebook cell progress is shown --
             ``"keep"`` (default) leaves the finished bars on screen as a per-stage
             timing log, ``"collapse"`` removes each bar once its stage is done, and
@@ -1227,6 +1420,8 @@ def scale(
     over a queue -- children never write bars themselves, because they share one
     stderr with no shared cursor and would overwrite each other.
     """
+
+    on_existing = _resolve_on_existing(on_existing, exist_ok, exist_skip)
 
     if execution_naming is None:
         execution_naming = default_execution_naming
@@ -1294,6 +1489,7 @@ def scale(
                 "image_id": image_id,
                 "label": _source_label(image_id, name),
                 "output_parent": str(output_parent),
+                "export_html": export_html,
                 "source_parameters": source_parameters,
                 "scripts": [
                     (str(s), str(output_parent / s.name)) for s in analysis_script
@@ -1312,8 +1508,7 @@ def scale(
                         _scale_execute_one(
                             job,
                             additional_parameters,
-                            exist_ok,
-                            exist_skip,
+                            on_existing,
                             kernel_name,
                             storage_parameter_name,
                             on_stage=lambda stage, label=job["label"]: (
@@ -1359,8 +1554,7 @@ def scale(
                     _scale_execute_one,
                     job,
                     additional_parameters,
-                    exist_ok,
-                    exist_skip,
+                    on_existing,
                     kernel_name,
                     storage_parameter_name,
                     None,

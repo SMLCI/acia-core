@@ -608,3 +608,115 @@ def test_openlineage_export_is_not_needed_to_import_acia():
     import importlib
 
     assert importlib.import_module("acia.analysis") is not None
+
+
+def test_a_reexported_source_makes_the_execution_folder_stale(tmp_path):
+    # scale(exist_skip=True) must not keep a segmentation whose movie was
+    # re-exported under the same pos/roi name (other ROI, registration, frames)
+    from acia.analysis import _has_stale_stage
+
+    source = _source(tmp_path)
+    ctx = StageContext.for_image(source, tmp_path / "run" / "output")
+    ctx.path("segmentation.npz").write_text("x")
+    ctx.record("Segment")
+
+    assert not _has_stale_stage(tmp_path / "run")
+
+    time.sleep(0.01)
+    tifffile.imwrite(source, np.zeros((8, 8), np.uint8))
+
+    assert _has_stale_stage(tmp_path / "run")
+    assert not _has_stale_stage(tmp_path / "empty")
+
+
+def _export_folder(root, experiment, rois=("pos001_roi001", "pos001_roi002")):
+    folder = root / experiment
+    folder.mkdir(parents=True)
+    for roi in rois:
+        tifffile.imwrite(folder / f"{roi}.tiff", np.zeros((4, 4), np.uint8))
+    (folder / "roi_export.json").write_text(
+        json.dumps({"schema": "acia.roi_export/v1", "experiment": experiment})
+    )
+    return folder
+
+
+def test_collect_roi_exports_names_runs_by_experiment(tmp_path):
+    from acia.analysis import collect_roi_exports, experiment_execution_naming
+
+    a = _export_folder(tmp_path, "JW_nd73-01")
+    b = _export_folder(tmp_path, "JW_nd73-02", rois=("pos003_roi001",))
+
+    entries = collect_roi_exports([a, (b, "second")])
+    assert [experiment_execution_naming(e) for e in entries] == [
+        "JW_nd73-01/pos001_roi001",
+        "JW_nd73-01/pos001_roi002",
+        "second/pos003_roi001",
+    ]
+    assert collect_roi_exports(a)[0]["experiment"] == "JW_nd73-01"
+
+    with pytest.raises(ValueError, match="both experiment"):
+        collect_roi_exports({a: "same", b: "same"})
+    with pytest.raises(ValueError, match="No ROI"):
+        collect_roi_exports(tmp_path / "JW_nd73-01", roi_glob="nothing*")
+
+
+def test_context_keys_carry_the_experiment(tmp_path):
+    folder = _export_folder(tmp_path, "JW_nd73-01")
+    ctx = StageContext.for_image(folder / "pos001_roi002.tiff", tmp_path / "out")
+    assert ctx.keys["experiment"] == "JW_nd73-01"
+    assert ctx.keys["position"] == 1 and ctx.keys["roi"] == 2
+
+    named = StageContext.for_image(
+        folder / "pos001_roi002.tiff", tmp_path / "out2", experiment="custom"
+    )
+    assert named.keys["experiment"] == "custom"
+
+    plain = StageContext.for_image(_source(tmp_path), tmp_path / "out3")
+    assert "experiment" not in plain.keys
+
+
+def test_execution_naming_for_flat_by_default_and_refuses_collisions(tmp_path):
+    from acia.analysis import collect_roi_exports, execution_naming_for
+
+    a = _export_folder(tmp_path, "JW_nd73-01")
+    b = _export_folder(tmp_path, "JW_nd73-02", rois=("pos003_roi001",))
+    entries = collect_roi_exports([a, b])
+
+    flat = execution_naming_for(entries)
+    assert [flat(e) for e in entries] == [
+        "pos001_roi001",
+        "pos001_roi002",
+        "pos003_roi001",
+    ]
+    nested = execution_naming_for(entries, experiment_subfolder=True)
+    assert nested(entries[0]) == "JW_nd73-01/pos001_roi001"
+
+    c = _export_folder(tmp_path, "JW_nd73-03", rois=("pos001_roi001",))
+    with pytest.raises(ValueError, match="experiment_subfolder=True"):
+        execution_naming_for(collect_roi_exports([a, c]))
+
+
+def test_scale_writes_html_only_when_asked(tmp_path):
+    import nbformat
+
+    from acia.analysis import scale
+
+    nb = nbformat.v4.new_notebook()
+    nb.cells = [
+        nbformat.v4.new_code_cell("image_id = None", metadata={"tags": ["parameters"]}),
+        nbformat.v4.new_code_cell("x = 1"),
+    ]
+    script = tmp_path / "stage.ipynb"
+    nbformat.write(nb, script)
+
+    for export_html, folder in ((False, "off"), (True, "on")):
+        scale(
+            tmp_path / folder,
+            analysis_script=[script],
+            image_ids=["a.tif"],
+            kernel_name="python3",
+            storage_parameter_name=None,
+            stage_progress="off",
+            export_html=export_html,
+        )
+        assert (tmp_path / folder / "a" / "stage.html").exists() is export_html

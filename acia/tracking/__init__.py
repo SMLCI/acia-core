@@ -262,3 +262,8 @@ def ctc_track_graph(ov: Overlay, tracklet_graph: nx.DiGraph):
             track_graph.add_edge(tracklet_nodes[-1].id, tracklets[succ_label][0].id)
 
     return track_graph
+
+
+# imported last: tracks_table -> output -> ``acia.tracking.TrackingSource``
+from .tracks_table import TracksTable as TracksTable  # noqa: E402
+from .tracks_table import tracks_table as tracks_table  # noqa: E402

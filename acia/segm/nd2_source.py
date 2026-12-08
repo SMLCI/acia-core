@@ -13,6 +13,9 @@ optional dependency, imported lazily inside :meth:`ND2SequenceSource._ensure_rea
 
 from __future__ import annotations
 
+import contextlib
+from typing import Any
+
 import numpy as np
 
 from acia import Q_
@@ -62,11 +65,13 @@ class ND2SequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         self._user_frame_interval = frame_interval
         self._user_timepoints = timepoints
 
-        # lazy state, populated by _ensure_reader()
-        self._reader = None
+        # lazy state, populated by _ensure_reader() (untyped: the nd2 reader and
+        # its dask array are only present when the optional backend is installed)
+        self._reader: Any = None
         self._sizes: dict[str, int] | None = None
-        self._dask = None
+        self._dask: Any = None
         self._axes: list[str] = []
+        self._seq_lookup: dict[tuple[int, int], int] | None = None
 
     # --- lazy reader / metadata ------------------------------------------------
 
@@ -259,6 +264,67 @@ class ND2SequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         plane = self._to_hwc(plane)
         return LocalImage(plane, frame=frame)
 
+    def stage_xy(self, frame: int) -> tuple[float, float] | None:
+        """Recorded stage XY (µm) of the image at ``(position, frame)``, if known.
+
+        Read from the per-frame metadata (no pixels), so it reports where the
+        stage actually was -- which is how a double shot is recognised (see
+        :mod:`acia.segm.acquisition_fixes`). ``None`` if unavailable.
+        """
+        self._ensure_reader()
+        assert self._reader is not None
+        if not 0 <= frame < self.size_t:
+            raise IndexError(f"frame {frame} out of range for size_t={self.size_t}")
+        try:
+            seq = self._sequence_index(frame)
+            if seq is None:
+                return None
+            channel = self._reader.frame_metadata(seq).channels[0]
+            x, y = channel.position.stagePositionUm[:2]
+            x, y = float(x), float(y)
+            if not (np.isfinite(x) and np.isfinite(y)):
+                return None
+            return (x, y)
+        except Exception:  # noqa: BLE001 - metadata is best-effort
+            return None
+
+    def stage_xyz(self, frame: int) -> tuple[float, float, float | None] | None:
+        """Recorded stage X, Y and Z/focus (µm) of ``(position, frame)``, if known.
+
+        Like :meth:`stage_xy`, from the per-frame metadata only. ``z`` is
+        ``None`` when the file records no finite Z. ``None`` if XY is unknown.
+        """
+        xy = self.stage_xy(frame)
+        if xy is None:
+            return None
+        z: float | None = None
+        try:
+            assert self._reader is not None
+            seq = self._sequence_index(frame)
+            if seq is not None:
+                pos = (
+                    self._reader.frame_metadata(seq)
+                    .channels[0]
+                    .position.stagePositionUm
+                )
+                if len(pos) > 2 and np.isfinite(float(pos[2])):
+                    z = float(pos[2])
+        except Exception:  # noqa: BLE001 - metadata is best-effort
+            z = None
+        return (xy[0], xy[1], z)
+
+    def _sequence_index(self, frame: int) -> int | None:
+        """The ND2 sequence (frame) index of ``(position, frame)``."""
+        assert self._reader is not None
+        if self._seq_lookup is None:
+            lookup: dict[tuple[int, int], int] = {}
+            for seq, loops in enumerate(self._reader.loop_indices):
+                if loops.get("Z", 0) != 0 or loops.get("C", 0) != 0:
+                    continue
+                lookup.setdefault((loops.get("T", 0), loops.get("P", 0)), seq)
+            self._seq_lookup = lookup
+        return self._seq_lookup.get((frame, self.position))
+
     # --- axis-name mapping -----------------------------------------------------
 
     def _build_indexer(self, frame: int) -> tuple:
@@ -298,10 +364,23 @@ class ND2SequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
 
     # --- cleanup ---------------------------------------------------------------
 
+    def close(self) -> None:
+        """Release the open ND2 file handle (the source stays usable).
+
+        A :class:`~acia.segm.open.SequenceFile` caches one source per position
+        and releases them through this method, so without it a long multi-position
+        run keeps every position's handle (and its memory map) open until the
+        garbage collector happens to get to it. Reading again re-opens the file.
+        """
+        reader, self._reader = self._reader, None
+        self._sizes = None
+        self._dask = None
+        self._seq_lookup = None
+        if reader is not None:
+            with contextlib.suppress(Exception):
+                reader.close()
+
     def __del__(self) -> None:
         """Best-effort close of the underlying ND2 file handle."""
-        try:
-            if self._reader is not None:
-                self._reader.close()
-        except Exception:  # noqa: BLE001 - cleanup must never raise
-            pass
+        with contextlib.suppress(Exception):
+            self.close()

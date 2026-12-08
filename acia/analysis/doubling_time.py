@@ -21,7 +21,7 @@ from typing import TYPE_CHECKING, Any, cast
 import numpy as np
 import pandas as pd
 
-from acia.analysis.units import UNIT_ATTR
+from acia.analysis.units import UNIT_ATTR, _is_pint_column
 
 if TYPE_CHECKING:
     import networkx as nx
@@ -64,8 +64,10 @@ def compute_doubling_times(
 
     Returns:
         A DataFrame indexed by the qualifying tracklet's label (index name
-        ``"tracklet"``), with columns ``start_time``, ``end_time`` and
-        ``doubling_time`` as ``pint[<unit>]`` columns (unit-safe, matching
+        ``"tracklet"``), with columns ``start_time`` (birth: first frame),
+        ``end_time`` (last frame the cell is seen), ``division_time`` (the
+        daughters' first frame) and ``doubling_time`` (``division_time -
+        start_time``, i.e. birth to birth) as ``pint[<unit>]`` columns (unit-safe, matching
         :func:`acia.analysis.attach_units`'s pint representation), where
         ``<unit>`` is ``source.timepoints``'s unit. The unit is also recorded
         in ``df.attrs["units"]`` for consistency with the rest of
@@ -89,7 +91,12 @@ def compute_doubling_times(
     labels: list[Any] = []
     start_times: list[float] = []
     end_times: list[float] = []
+    division_times: list[float] = []
     doubling_times: list[float] = []
+    dt_lo: list[float] = []
+    dt_hi: list[float] = []
+    dt_sd: list[float] = []
+    frame_gaps: list[int] = []
 
     n_timepoints = len(timepoints)
 
@@ -118,9 +125,11 @@ def compute_doubling_times(
 
         start_time = timepoints[node_attrs["start_frame"]]
         end_time = timepoints[node_attrs["end_frame"]]
-        doubling_time = (
-            timepoints[tracklet_graph.nodes[child]["start_frame"]] - start_time
-        )
+        # the division is dated by the daughters' first frame: a cell seen on
+        # frames s..e lives e - s + 1 frames, so its cycle runs to the next
+        # birth, one interval past its own last frame (end_time)
+        division_time = timepoints[tracklet_graph.nodes[child]["start_frame"]]
+        doubling_time = division_time - start_time
 
         if doubling_time.magnitude < 0:
             raise ValueError(
@@ -129,9 +138,27 @@ def compute_doubling_times(
                 "starts before parent)"
             )
 
+        # Frame timing: the true birth lies after the frame before the first
+        # observation, and the true division after the mother's last frame --
+        # each end is only known to within one frame interval. The widest
+        # possible cycle runs from the frame before birth to the daughters'
+        # first frame, the narrowest from birth to the frame before that.
+        s_frame = node_attrs["start_frame"]
+        c_frame = tracklet_graph.nodes[child]["start_frame"]
+        before_birth = timepoints[s_frame - 1] if s_frame > 0 else start_time
+        before_division = timepoints[c_frame - 1] if c_frame > 0 else division_time
+        birth_step = (start_time - before_birth).to(unit_str).magnitude
+        division_step = (division_time - before_division).to(unit_str).magnitude
+        dt_lo.append((before_division - start_time).to(unit_str).magnitude)
+        dt_hi.append((division_time - before_birth).to(unit_str).magnitude)
+        # each end is uniform over its interval: variance step**2 / 12
+        dt_sd.append(float(np.sqrt((birth_step**2 + division_step**2) / 12)))
+        frame_gaps.append(int(c_frame - node_attrs["end_frame"] - 1))
+
         labels.append(n)
         start_times.append(start_time.to(unit_str).magnitude)
         end_times.append(end_time.to(unit_str).magnitude)
+        division_times.append(division_time.to(unit_str).magnitude)
         doubling_times.append(doubling_time.to(unit_str).magnitude)
 
     pint_dtype = f"pint[{unit_str}]"
@@ -139,16 +166,222 @@ def compute_doubling_times(
         {
             "start_time": pd.array(start_times, dtype=pint_dtype),
             "end_time": pd.array(end_times, dtype=pint_dtype),
+            "division_time": pd.array(division_times, dtype=pint_dtype),
             "doubling_time": pd.array(doubling_times, dtype=pint_dtype),
+            "doubling_time_lo": pd.array(dt_lo, dtype=pint_dtype),
+            "doubling_time_hi": pd.array(dt_hi, dtype=pint_dtype),
+            "doubling_time_sd": pd.array(dt_sd, dtype=pint_dtype),
+            "frame_gap": np.asarray(frame_gaps, dtype=int),
         },
         index=pd.Index(labels, name="tracklet"),
     )
     df.attrs[UNIT_ATTR] = {
-        "start_time": unit_str,
-        "end_time": unit_str,
-        "doubling_time": unit_str,
+        col: unit_str
+        for col in (
+            "start_time",
+            "end_time",
+            "division_time",
+            "doubling_time",
+            "doubling_time_lo",
+            "doubling_time_hi",
+            "doubling_time_sd",
+        )
     }
     return df
+
+
+#: tracklet status values of :func:`classify_tracklets`
+TRACKLET_STATUSES = ("divided", "censored", "excluded")
+
+
+def classify_tracklets(
+    tracklet_graph: nx.DiGraph, source: ImageSequenceSource
+) -> pd.DataFrame:
+    """Say for *every* tracklet whether it yields a doubling time, and why not.
+
+    :func:`compute_doubling_times` keeps only clean divisions; this is the
+    complete account of the rest, so that cells which never divide do not
+    silently disappear. Each tracklet gets a ``status`` and a ``reason``:
+
+    * ``divided`` -- one mother, two daughters: a doubling time exists
+      (``reason`` is ``"clean division"``, or ``"clean division (frame gap)"``
+      when the daughters appear more than one frame after the mother's last
+      frame).
+    * ``censored`` -- the cycle was not seen to its end or from its start, so
+      it says nothing about growth by itself: ``"alive at movie end"``,
+      ``"lost (no division seen)"`` (ends before the movie does without
+      daughters: left the field, or the tracker lost it) or
+      ``"present at start (birth unknown)"``.
+    * ``excluded`` -- a topology a doubling time cannot be read from:
+      ``"one daughter (other lost)"``, ``"more than two daughters"`` or
+      ``"more than one mother"``.
+
+    Args:
+        tracklet_graph: as for :func:`compute_doubling_times`.
+        source: the time-calibrated image sequence.
+
+    Returns:
+        One row per tracklet (index ``"tracklet"``): ``start_frame``,
+        ``end_frame``, ``n_mothers``, ``n_daughters``, ``observed`` (first to
+        last frame, ``pint[<time unit>]``), ``status`` and ``reason``.
+    """
+    timepoints = source.timepoints
+    if timepoints is None:
+        raise ValueError(
+            "classifying tracklets requires time calibration -- source has "
+            "neither an explicit frame_interval nor per-frame timepoints set"
+        )
+    unit_str = str(timepoints.units)
+    last_frame = len(timepoints) - 1
+    rows = []
+    for n in tracklet_graph.nodes:
+        attrs = tracklet_graph.nodes[n]
+        s, e = int(attrs["start_frame"]), int(attrs["end_frame"])
+        n_in = tracklet_graph.in_degree(n)
+        n_out = tracklet_graph.out_degree(n)
+        if n_out == 0:
+            status = "censored"
+            reason = (
+                "alive at movie end" if e >= last_frame else "lost (no division seen)"
+            )
+        elif n_out == 1:
+            status, reason = "excluded", "one daughter (other lost)"
+        elif n_out > 2:
+            status, reason = "excluded", "more than two daughters"
+        elif n_in == 0:
+            status, reason = "censored", "present at start (birth unknown)"
+        elif n_in > 1:
+            status, reason = "excluded", "more than one mother"
+        else:
+            child_start = min(
+                tracklet_graph.nodes[c]["start_frame"]
+                for c in tracklet_graph.successors(n)
+            )
+            status = "divided"
+            reason = (
+                "clean division"
+                if child_start == e + 1
+                else "clean division (frame gap)"
+            )
+        e_clamped = min(max(e, 0), last_frame)
+        s_clamped = min(max(s, 0), last_frame)
+        observed = (
+            (timepoints[e_clamped] - timepoints[s_clamped]).to(unit_str).magnitude
+        )
+        rows.append((n, s, e, n_in, n_out, observed, status, reason))
+    df = pd.DataFrame(
+        rows,
+        columns=[
+            "tracklet",
+            "start_frame",
+            "end_frame",
+            "n_mothers",
+            "n_daughters",
+            "observed",
+            "status",
+            "reason",
+        ],
+    ).set_index("tracklet")
+    df["observed"] = pd.array(df["observed"].to_numpy(float), dtype=f"pint[{unit_str}]")
+    df.attrs[UNIT_ATTR] = {"observed": unit_str}
+    return df
+
+
+def division_census(
+    status: pd.DataFrame,
+    sizes: pd.DataFrame | None = None,
+    *,
+    arrest_min_observation: Any = None,
+    arrest_max_growth: float = 0.2,
+) -> dict[str, Any]:
+    """How many cells divided, were cut off, or stopped growing -- one dict.
+
+    A report, not an analysis input: it makes zero growth visible without
+    imputing anything. Cells that were not seen to divide are *not* counted as
+    "no growth" by default -- most of them were simply cut off by the movie's
+    end or lost by the tracker. Only a cell that was **watched long enough**
+    without dividing counts towards the denominator of ``fraction_divided``,
+    and only such a cell whose size did not grow counts as ``n_arrested``.
+
+    Args:
+        status: :func:`classify_tracklets` output.
+        sizes: optional :func:`acia.analysis.growth_rate.fit_tracklet_sizes`
+            output for (at least) the non-dividing tracklets; needed for
+            ``n_arrested``.
+        arrest_min_observation: how long a non-dividing cell must have been
+            observed to count (``"120 min"``, a pint quantity, or a number in
+            the unit of ``status["observed"]``). ``None`` disables the
+            long-observation counts.
+        arrest_max_growth: a long-observed, non-dividing cell is ``arrested``
+            when its fitted relative size change over the observation is below
+            this (default 0.2 = 20 %) or its growth-rate interval includes 0.
+
+    Returns:
+        ``n_tracklets``, ``n_divided``, ``n_censored``, ``n_excluded``,
+        ``n_long_not_divided``, ``n_arrested``, ``fraction_divided``
+        (``n_divided / (n_divided + n_long_not_divided)``) and the settings.
+        Undefined values are ``None`` -- never NaN or infinity, so the dict is
+        valid JSON.
+    """
+    from acia import Q_
+
+    counts = status["status"].value_counts()
+    out: dict[str, Any] = {
+        "n_tracklets": int(len(status)),
+        "n_divided": int(counts.get("divided", 0)),
+        "n_censored": int(counts.get("censored", 0)),
+        "n_excluded": int(counts.get("excluded", 0)),
+        "n_long_not_divided": None,
+        "n_arrested": None,
+        "fraction_divided": None,
+        "arrest_min_observation": None
+        if arrest_min_observation is None
+        else str(arrest_min_observation),
+        "arrest_max_growth": arrest_max_growth,
+    }
+    if arrest_min_observation is None:
+        return out
+    unit = _unit_of(status, "observed")
+    if isinstance(arrest_min_observation, (int, float)):
+        threshold = float(arrest_min_observation)
+    else:
+        threshold = float(Q_(arrest_min_observation).to(unit).magnitude)
+    observed = (
+        np.asarray(status["observed"].values.quantity.to(unit).magnitude, float)
+        if _is_pint_column(status["observed"])
+        else np.asarray(status["observed"], float)
+    )
+    long_nd = (
+        (status["status"].to_numpy() == "censored")
+        & (status["n_daughters"].to_numpy() == 0)
+        & (observed >= threshold)
+    )
+    out["n_long_not_divided"] = int(long_nd.sum())
+    denom = out["n_divided"] + out["n_long_not_divided"]
+    out["fraction_divided"] = (out["n_divided"] / denom) if denom else None
+    if sizes is not None:
+        ids = status.index[long_nd]
+        sub = sizes.reindex(ids)
+        change = sub["size_change"].to_numpy(float)
+        lo_col, hi_col = sub["mu_fit_ci_lo"], sub["mu_fit_ci_hi"]
+        lo = np.asarray(
+            lo_col.values.quantity.magnitude if _is_pint_column(lo_col) else lo_col,
+            float,
+        )
+        hi = np.asarray(
+            hi_col.values.quantity.magnitude if _is_pint_column(hi_col) else hi_col,
+            float,
+        )
+        arrested = (change < arrest_max_growth) | ((lo <= 0) & (hi >= 0))
+        out["n_arrested"] = int(np.sum(arrested))
+    return out
+
+
+def _unit_of(df: pd.DataFrame, col: str) -> str:
+    """Unit of a pint column, else the one recorded in ``df.attrs``, else ``""``."""
+    if _is_pint_column(df[col]):
+        return str(df[col].pint.units)
+    return str((df.attrs.get(UNIT_ATTR) or {}).get(col, ""))
 
 
 def _compute_hose_bands(
@@ -158,6 +391,7 @@ def _compute_hose_bands(
     min_n: int,
     n_bootstrap: int,
     random_state,
+    value_col: str = "doubling_time",
 ) -> tuple[np.ndarray, np.ndarray, dict[float, tuple[np.ndarray, np.ndarray]], str]:
     """Pure computation behind :func:`plot_doubling_time_hose` (no plotting).
 
@@ -173,6 +407,13 @@ def _compute_hose_bands(
         ``(lo, hi)`` plain-float arrays, aligned the same way. Grid points
         with fewer than ``min_n`` alive-and-qualifying cells are ``NaN`` in
         ``mean_arr`` and every band.
+
+    A cell is alive from its birth (``start_time``) until it divides
+    (``division_time``, exclusive), falling back to its last observed frame
+    (``end_time``, inclusive) for tables without a ``division_time`` column --
+    on the movie's own frame grid both give the same cross-sections.
+    ``value_col`` selects the per-cell value (in its own unit, e.g. a growth
+    rate); only the time columns are converted to the grid's unit.
     """
     if n_bootstrap < 1:
         raise ValueError(f"n_bootstrap must be >= 1, got {n_bootstrap}.")
@@ -191,12 +432,15 @@ def _compute_hose_bands(
     unit_str = str(time_grid.units)
     t_grid = time_grid.to(unit_str).magnitude
 
+    has_division = "division_time" in doubling_times_df.columns
     if len(doubling_times_df) > 0:
         start = doubling_times_df["start_time"].values.quantity.to(unit_str).magnitude
-        end = doubling_times_df["end_time"].values.quantity.to(unit_str).magnitude
-        values = (
-            doubling_times_df["doubling_time"].values.quantity.to(unit_str).magnitude
-        )
+        end_col = "division_time" if has_division else "end_time"
+        end = doubling_times_df[end_col].values.quantity.to(unit_str).magnitude
+        values = doubling_times_df[value_col].values.quantity
+        if value_col == "doubling_time":
+            values = values.to(unit_str)
+        values = np.asarray(values.magnitude, dtype=float)
     else:
         start = end = values = np.array([], dtype=float)
 
@@ -209,7 +453,8 @@ def _compute_hose_bands(
     rng = np.random.default_rng(random_state)
 
     for i, t in enumerate(t_grid):
-        alive = values[(start <= t) & (t <= end)]
+        until = (t < end) if has_division else (t <= end)
+        alive = values[(start <= t) & until & ~np.isnan(values)]
         if alive.size < min_n:
             continue
 
@@ -235,12 +480,14 @@ def plot_doubling_time_hose(
     n_bootstrap: int = 1000,
     random_state=0,
     ax: Axes | None = None,
+    value_col: str = "doubling_time",
+    value_label: str | None = None,
 ) -> Figure:
     """Plot mean doubling time evolving over the experiment as a "temporal hose".
 
     At every time ``t`` in ``time_grid``, a cell contributes its
     ``doubling_time`` to the cross-section at ``t`` for as long as it was
-    alive -- i.e. whenever ``start_time <= t <= end_time`` -- not just at the
+    alive -- i.e. whenever ``start_time <= t < division_time`` -- not just at the
     single instant it divided. Grid points with fewer than ``min_n``
     alive-and-qualifying cells are left as ``NaN`` (a gap in the plotted line
     and bands, rather than a value computed from too few observations).
@@ -282,6 +529,10 @@ def plot_doubling_time_hose(
             (``0``) so repeated calls are reproducible.
         ax: optional matplotlib :class:`~matplotlib.axes.Axes` to draw into.
             When ``None`` a new figure and axes are created.
+        value_col: the per-cell column to average -- ``"doubling_time"``
+            (default) or any other per-cycle value in the same table, e.g. a
+            per-cell growth rate (:func:`acia.analysis.growth_rate.compute_cell_growth_rates`).
+        value_label: y-axis label; defaults to ``"<value_col> [<unit>]"``.
 
     Returns:
         A matplotlib :class:`~matplotlib.figure.Figure` with the mean
@@ -306,7 +557,13 @@ def plot_doubling_time_hose(
         )
 
     t_grid, mean_arr, bands, unit_str = _compute_hose_bands(
-        doubling_times_df, time_grid, ci_levels, min_n, n_bootstrap, random_state
+        doubling_times_df,
+        time_grid,
+        ci_levels,
+        min_n,
+        n_bootstrap,
+        random_state,
+        value_col=value_col,
     )
 
     if ax is None:
@@ -328,7 +585,14 @@ def plot_doubling_time_hose(
     ax.plot(t_grid, mean_arr, color="tab:blue", lw=2, label="mean", zorder=5)
 
     ax.set_xlabel(f"time [{unit_str}]")
-    ax.set_ylabel(f"doubling time [{unit_str}]")
+    if value_label is None:
+        value_unit = (
+            unit_str
+            if value_col == "doubling_time"
+            else _unit_of(doubling_times_df, value_col)
+        )
+        value_label = f"{value_col.replace('_', ' ')} [{value_unit}]"
+    ax.set_ylabel(value_label)
     ax.legend()
     fig.tight_layout()
 

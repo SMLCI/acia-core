@@ -8,6 +8,7 @@ import inspect
 import io
 import logging
 import os
+import shutil
 import time
 from typing import TYPE_CHECKING
 
@@ -316,6 +317,13 @@ class JupyterVisualizationMixin:
 
         # Return empty string to satisfy _repr_html_ protocol
         return ""
+
+
+def _resolve_channel(channel: int | str, names: list[str]) -> int:
+    """The dashboard's display channel -> index (see :func:`acia.base.resolve_channel`)."""
+    from acia.base import resolve_channel
+
+    return resolve_channel(channel, names)
 
 
 def _encode_frame_png(source, frame: int = 0, channel: int | None = None):
@@ -1079,11 +1087,17 @@ _SEQUENCE_DASHBOARD_CSS = _SEQUENCE_DASHBOARD_CSS_TEXT = r"""
 .acia-sd .sd-rz{background:var(--border);cursor:col-resize;}
 .acia-sd .sd-rz:hover{background:var(--accent);}
 .acia-sd .sd-gal{overflow-y:auto;padding:8px;display:flex;flex-direction:column;gap:6px;}
+.acia-sd{position:relative;}
 .acia-sd .sd-thumb{position:relative;height:44px;flex:none;border-radius:7px;overflow:hidden;cursor:pointer;
-  border:1.5px solid transparent;background:var(--panel-3);
-  transition:height .3s cubic-bezier(.2,.75,.2,1);}
-.acia-sd .sd-thumb:hover{height:var(--exp,300px);}
+  border:1.5px solid transparent;background:var(--panel-3);}
+.acia-sd .sd-thumb:hover{border-color:var(--border-strong);}
 .acia-sd .sd-thumb.sel{border-color:var(--accent);}
+.acia-sd .sd-pop{position:absolute;z-index:20;display:none;pointer-events:none;border-radius:8px;overflow:hidden;
+  background:var(--panel-3);border:1px solid var(--border-strong);box-shadow:0 8px 28px rgba(0,0,0,.35);}
+.acia-sd .sd-pop.on{display:block;}
+.acia-sd .sd-pop img{display:block;width:100%;height:100%;object-fit:contain;}
+.acia-sd .sd-pop .ix{position:absolute;left:8px;bottom:6px;font-family:var(--font-mono);font-size:12px;
+  font-weight:600;color:#fff;text-shadow:0 1px 3px #000;}
 .acia-sd .sd-thumb img{position:absolute;inset:0;width:100%;height:100%;object-fit:cover;}
 .acia-sd .sd-thumb .ix{position:absolute;left:6px;bottom:4px;font-family:var(--font-mono);font-size:11px;
   font-weight:600;color:#fff;text-shadow:0 1px 3px #000;}
@@ -1130,10 +1144,15 @@ _SEQUENCE_DASHBOARD_CSS = _SEQUENCE_DASHBOARD_CSS_TEXT = r"""
 .acia-sd .sd-hint{font-size:12px;letter-spacing:normal;text-transform:none;cursor:help;
   color:var(--text-dim);}
 .acia-sd .sd-crop{width:100%;height:auto;display:block;border-radius:6px;background:var(--panel-3);}
+.acia-sd .sd-loupe{width:100%;max-width:280px;aspect-ratio:1/1;display:block;border-radius:6px;
+  background:var(--panel-3);image-rendering:pixelated;cursor:zoom-in;}
 .acia-sd .sd-frbar{display:flex;align-items:center;gap:8px;padding:7px 14px;flex:none;
   border-top:1px solid var(--border);background:var(--panel-2);
   font-family:var(--font-mono);font-size:11px;color:var(--text-dim);}
-.acia-sd .sd-frbar input[type=range]{vertical-align:middle;}
+.acia-sd .sd-frbar input[type=range]{flex:1;min-width:120px;vertical-align:middle;}
+.acia-sd .sd-frbar .sd-frbtn{padding:2px 7px;font-size:12px;line-height:1.2;}
+.acia-sd .sd-frbar .sd-frnum{width:64px;font-family:var(--font-mono);font-size:11px;}
+.acia-sd .sd-frbar .sd-frlbl,.acia-sd .sd-frbar .sd-frhint,.acia-sd .sd-frbar .sd-frstage{flex:none;white-space:nowrap;}
 .acia-sd .sd-tools{display:flex;gap:8px;align-items:center;padding:9px 12px;border-top:1px solid var(--border);
   background:var(--panel-2);flex-wrap:wrap;}
 .acia-sd button{border:1px solid var(--border);background:var(--panel);color:var(--text);border-radius:7px;
@@ -1158,6 +1177,12 @@ _SEQUENCE_DASHBOARD_CSS = _SEQUENCE_DASHBOARD_CSS_TEXT = r"""
   color:var(--text-dim);white-space:nowrap;cursor:pointer;}
 .acia-sd .sd-view{display:flex;align-items:center;gap:6px;font-family:var(--font-mono);font-size:10px;
   color:var(--text-faint);}
+.acia-sd .sd-chan{display:flex;align-items:center;gap:6px;font-family:var(--font-mono);font-size:10px;
+  color:var(--text-faint);}
+.acia-sd .sd-chan select{font-family:var(--font-mono);font-size:11px;}
+.acia-sd .sd-chan[hidden],.acia-sd .sd-frmissing[hidden]{display:none;}
+.acia-sd .sd-frbar .sd-frmissing{flex:none;white-space:nowrap;font-family:var(--font-mono);font-size:10.5px;
+  color:#8a4b00;background:rgba(230,150,30,.18);border-radius:4px;padding:1px 6px;}
 .acia-sd .sd-toast{position:absolute;bottom:14px;left:50%;transform:translateX(-50%);background:var(--text);
   color:var(--bg);padding:8px 14px;border-radius:8px;font-size:12.5px;opacity:0;transition:.25s;pointer-events:none;}
 .acia-sd .sd-toast.show{opacity:1;}
@@ -1167,6 +1192,25 @@ _SEQUENCE_DASHBOARD_ESM = _SEQUENCE_DASHBOARD_ESM_TEXT = r"""
 // SequenceDashboard render() -- three-pane curation UI (accordion gallery,
 // resizable panes, ROI editor with draw + point-fit). Images arrive from Python
 // as PNG bytes (model.send/on). UNVERIFIED headless; validated by a real run.
+// Where the hover preview of a gallery row goes. All rects share one coordinate
+// system. The preview starts right of the gallery pane, so it can never cover
+// the list it previews (rows keep a fixed height -- hovering never reflows the
+// list); it is centred on the hovered row and clamped into the editor pane,
+// scaled down to fit that pane. Pure, so it can be checked without a browser.
+function placePreview(galRect, rowRect, paneRect, aspect, maxW) {
+  const GAP = 8;
+  const left = galRect.right + GAP;
+  const availW = Math.max(0, paneRect.right - GAP - left);
+  const availH = Math.max(0, paneRect.bottom - paneRect.top - 2 * GAP);
+  let w = Math.min(maxW, availW), h = w * aspect;
+  if (h > availH) { h = availH; w = h / aspect; }
+  w = Math.round(w); h = Math.round(h);
+  const mid = (rowRect.top + rowRect.bottom) / 2;
+  const top = Math.round(Math.max(paneRect.top + GAP,
+    Math.min(mid - h / 2, paneRect.bottom - GAP - h)));
+  return { left: left, top: top, width: w, height: h };
+}
+
 function render({ model, el }) {
   el.innerHTML = "";
   const root = document.createElement("div");
@@ -1178,9 +1222,19 @@ function render({ model, el }) {
   const ASPECT = dims[1] / dims[0];
   const NPOS = md.num_positions || (model.get("positions") || []).length || 1;
   const NT = md.num_timepoints || 1;
+  // Display channel: one at a time, picked in the editor header (or `c`);
+  // the configured default arrives as the `channel` trait.
+  const CH_NAMES = (model.get("channel_names") || []).length
+    ? model.get("channel_names") : (md.channels || []);
+  const NCH = Math.max(1, CH_NAMES.length);
+  const chLabel = (c) => CH_NAMES[c] || ("ch" + c);
   // The frame the editor opens on -- the middle one by default, since frame 0
   // of a growing culture is usually empty (see SequenceDashboard.preview_frame).
   const FRAME0 = Math.max(0, Math.min(NT - 1, +model.get("preview_frame") || 0));
+  // Positions are shown 1-based, as Nikon NIS-Elements and Zeiss ZEN number
+  // them (and as the exported pos001_roi001 files are named); internally and in
+  // selection.json a position stays its 0-based index.
+  const posLabel = (p) => "pos " + String(p + 1).padStart(3, "0");
   const PX = md.pixel_size_um || null;
   const COLORS = ["--roi-1","--roi-2","--roi-3","--roi-4","--roi-5"];
   const cvar = (v) => getComputedStyle(root).getPropertyValue(v).trim();
@@ -1200,8 +1254,11 @@ function render({ model, el }) {
         "<span class='sd-galn'>" + NPOS + "</span></div><div class='sd-gal'></div></div>" +
       "<div class='sd-rz' data-side='l'></div>" +
       "<div class='sd-pane sd-editor'><div class='sd-head'>" +
-        "<span class='sd-epos'>pos 000</span>" +
+        "<span class='sd-epos'>" + posLabel(0) + "</span>" +
         "<span style='display:flex;gap:10px;align-items:center'>" +
+        "<span class='sd-chan'" + (NCH > 1 ? "" : " hidden") +
+          " title='Display channel (c cycles through them while the pointer is over the widget)'>channel " +
+          "<select class='sd-ch'></select></span>" +
         "<span class='sd-view'>size <input type='range' class='sd-vs' min='300' max='2400' value='" +
           model.get("view_size") + "'></span>" +
         "<button class='sd-full' title='Toggle fullscreen (Ctrl/Cmd+scroll over the image also zooms)'>⛶ Fullscreen</button>" +
@@ -1211,10 +1268,23 @@ function render({ model, el }) {
         "<span class='sd-hint' title='Delete/Backspace removes the active ROI; Ctrl/Cmd+C duplicates it (multi mode) -- hover the widget for shortcuts to apply'>⌨</span></h3>" +
         "<div class='sd-spec'>no ROI selected</div></div>" +
         "<div class='sd-card sd-crop-card' hidden><h3>Crop Preview</h3>" +
-        "<canvas class='sd-crop'></canvas></div></div></div>" +
-        "<div class='sd-frbar'>frame <input type='range' class='sd-frame' min='0' max='" + (NT - 1) + "' value='" + FRAME0 + "'>" +
-        " <span class='sd-frlbl'>" + FRAME0 + " / " + NT + "</span>" +
-        " <span class='sd-frhint' title='An ROI you draw or edit here is anchored to this frame. " +
+        "<canvas class='sd-crop'></canvas></div>" +
+        "<div class='sd-card sd-loupe-card' hidden><h3>Loupe <span class='sd-loupe-z'></span>" +
+        "<span class='sd-hint' title='Magnified view around the pointer while fitting points. +/- or the mouse wheel over the loupe change the zoom.'>&#9432;</span></h3>" +
+        "<canvas class='sd-loupe' width='280' height='280'></canvas></div></div></div>" +
+        "<div class='sd-frbar'>frame " +
+        "<button class='sd-frbtn' data-step='first' title='First frame'>⏮</button>" +
+        "<button class='sd-frbtn' data-step='-1' title='Previous frame (←, Shift+← = 10)'>◀</button>" +
+        "<input type='range' class='sd-frame' min='0' max='" + (NT - 1) + "' value='" + FRAME0 + "'>" +
+        "<button class='sd-frbtn' data-step='1' title='Next frame (→, Shift+→ = 10)'>▶</button>" +
+        "<button class='sd-frbtn' data-step='last' title='Last frame'>⏭</button>" +
+        "<input type='number' class='sd-frnum' min='0' max='" + (NT - 1) + "' value='" + FRAME0 + "' title='Type a frame number and press Enter'>" +
+        " <span class='sd-frlbl'>/ " + (NT - 1) + "</span>" +
+        " <span class='sd-frmissing' hidden title='The display channel was not acquired at this frame (e.g. fluorescence imaged only every Nth frame); it is shown -- and exported -- as zeros here.'>channel not acquired at this frame</span>" +
+        " <span class='sd-frstage' title='Stage position recorded for this image (from the file metadata). A jump against the neighbouring frames hints at a double shot.'></span>" +
+        " <span class='sd-frhint' title='Frames are numbered from 0 (as in the Python API and every table); " +
+        "positions from 1 (pos 001 = the file&#39;s first position, as in NIS-Elements/ZEN; its index in selection.json is 0). " +
+        "An ROI you draw or edit here is anchored to this frame. " +
         "The anchor is saved in selection.json and used to place the crop correctly after drift " +
         "correction. A dashed, greyed box was annotated on a different frame -- move it to re-anchor " +
         "it here.'>· ROI anchor &#9432;</span></div>" +
@@ -1263,8 +1333,18 @@ function render({ model, el }) {
     renderEditor();
   }
 
-  let selections = (model.get("selections") || []).map((x) => Object.assign({}, x));
+  // The trait holds each ROI in its saved form, {roi: {center, size, angle}};
+  // the editor works on flat x/y/w/h. Convert on the way in (pushSelections
+  // converts back) -- without this a resumed ROI has no size (NaN x NaN).
+  const fromTrait = (x) => {
+    const r = x.roi || {}, c = r.center || [x.x, x.y], sz = r.size || [x.w, x.h];
+    return { id: x.id, position: x.position, label: x.label || "", ci: x.ci || 0,
+      anchor_frame: x.anchor_frame || 0,
+      x: +c[0], y: +c[1], w: +sz[0], h: +sz[1], angle: +(r.angle !== undefined ? r.angle : x.angle) || 0 };
+  };
+  let selections = (model.get("selections") || []).map(fromTrait);
   let currentPos = 0, activeId = null, mode = model.get("roi_mode") || "single";
+  let channel = Math.max(0, Math.min(NCH - 1, +model.get("channel") || 0));
   const collapsedPos = new Set(); // position headers collapsed in the selections list
   // start past the highest id already present (e.g. resumed from a saved
   // selection.json) so newly drawn/fitted ROIs never collide with those ids
@@ -1282,24 +1362,37 @@ function render({ model, el }) {
   model.on("msg:custom", (msg, buffers) => {
     if (!msg) return;
     if (msg.type === "thumb") {
-      const cb = pending["t" + msg.pos]; delete pending["t" + msg.pos];
-      if (cb && buffers && buffers[0]) cb(blobUrl(buffers[0]));
+      // a reply for a channel the user has switched away from is dropped; the
+      // row was re-queued for the current channel when it switched
+      if (msg.channel === undefined || msg.channel === channel) {
+        const cb = pending["t" + msg.pos]; delete pending["t" + msg.pos];
+        if (cb && buffers && buffers[0]) cb(blobUrl(buffers[0]));
+      }
       thumbInFlight--; pumpThumbQueue();
     } else if (msg.type === "frame") {
-      clearTimeout(frameTimer);
-      if (buffers && buffers[0]) { frameImgPos = msg.pos; frameImg.src = blobUrl(buffers[0]); }
+      frameInFlight = false;
+      if (buffers && buffers[0]) {
+        const entry = { url: blobUrl(buffers[0]), stage: msg.stage || null, missing: !!msg.missing };
+        const mc = msg.channel === undefined ? channel : msg.channel;
+        cachePut(frameKey(msg.pos, msg.t, mc), entry);
+        // a reply for a frame the user has already moved past is only cached
+        if (msg.pos === currentPos && msg.t === frame && mc === channel) { clearTimeout(frameTimer); showFrame(msg.pos, entry); }
+      }
+      pumpFrame();
     } else if (msg.type === "error") {
       if (msg.kind === "thumb") {
         delete pending["t" + msg.pos];
         thumbInFlight--; pumpThumbQueue();
         return;
       }
-      if (msg.kind === "frame" && msg.pos === currentPos) {
+      if (msg.kind === "frame") frameInFlight = false;
+      if (msg.kind === "frame" && msg.pos === currentPos && (msg.t === undefined || msg.t === frame)) {
         clearTimeout(frameTimer);
-        showStatus("Error loading pos " + String(msg.pos).padStart(3, "0") + ": " + (msg.message || "failed to load"), true);
-        frameImgPos = -1; renderSpec();
+        showStatus("Error loading " + posLabel(msg.pos) + ": " + (msg.message || "failed to load"), true);
+        frameImgPos = -1; renderSpec(); pumpFrame();
         return;
       }
+      if (msg.kind === "frame") { pumpFrame(); return; }
       if (msg.kind === "fit" && picking) {
         // surfaced persistently in the readout (not a fleeting toast) and
         // reset for a fresh 4-point attempt, instead of leaving the counter
@@ -1337,7 +1430,7 @@ function render({ model, el }) {
     while (thumbInFlight < MAX_THUMB_INFLIGHT && thumbQueue.length) {
       const ix = thumbQueue.shift();
       thumbInFlight++;
-      model.send({ type: "thumb", pos: ix, downscale: 8 });
+      model.send({ type: "thumb", pos: ix, downscale: 8, channel: channel });
     }
   }
   const io = new IntersectionObserver((ents) => {
@@ -1346,6 +1439,7 @@ function render({ model, el }) {
         const t = e.target, ix = +t.dataset.ix;
         pending["t" + ix] = (url) => {
           const img = document.createElement("img"); img.src = url; t.insertBefore(img, t.firstChild);
+          if (popIx === ix) showPreview(t);
         };
         thumbQueue.push(ix);
         io.unobserve(t);
@@ -1353,22 +1447,42 @@ function render({ model, el }) {
     });
     pumpThumbQueue();
   }, { root: gal, rootMargin: "150px" });
-  function computeExp() {
-    const w = gal.clientWidth - 16;
-    root.querySelectorAll(".sd-thumb").forEach((t) => t.style.setProperty("--exp", Math.max(150, Math.round(w * ASPECT)) + "px"));
+  // hover preview: one shared popover beside the gallery (see placePreview)
+  const PREVIEW_MAX_W = 420;
+  const pop = document.createElement("div"); pop.className = "sd-pop"; root.appendChild(pop);
+  let popIx = -1;
+  function relRect(r, o) {
+    return { left: r.left - o.left, right: r.right - o.left, top: r.top - o.top, bottom: r.bottom - o.top };
   }
+  function showPreview(t) {
+    const o = root.getBoundingClientRect();
+    const p = placePreview(relRect(main.children[0].getBoundingClientRect(), o),
+      relRect(t.getBoundingClientRect(), o), relRect(main.children[2].getBoundingClientRect(), o),
+      ASPECT, PREVIEW_MAX_W);
+    popIx = +t.dataset.ix;
+    if (p.width < 40 || p.height < 30) { pop.classList.remove("on"); return; }
+    const img = t.querySelector("img");
+    pop.innerHTML = (img ? "<img src='" + img.src + "'>" : "") + "<span class='ix'>" + posLabel(popIx) + "</span>";
+    pop.style.left = p.left + "px"; pop.style.top = p.top + "px";
+    pop.style.width = p.width + "px"; pop.style.height = p.height + "px";
+    pop.classList.add("on");
+  }
+  function hidePreview() { popIx = -1; pop.classList.remove("on"); pop.innerHTML = ""; }
+  gal.addEventListener("scroll", hidePreview, { passive: true });
+  gal.addEventListener("pointerleave", hidePreview);
   function buildGallery() {
     gal.innerHTML = "";
     for (let i = 0; i < NPOS; i++) {
       const d = document.createElement("div");
       d.className = "sd-thumb" + (i === currentPos ? " sel" : "");
       d.dataset.ix = i;
-      d.innerHTML = "<span class='ix'>pos " + String(i).padStart(3, "0") + "</span>" +
+      d.innerHTML = "<span class='ix'>" + posLabel(i) + "</span>" +
         (roisAt(i).length ? "<span class='dot'></span>" : "");
       d.onclick = () => selectPos(i);
+      d.addEventListener("pointerenter", () => showPreview(d));
+      d.addEventListener("pointerleave", hidePreview);
       gal.appendChild(d); io.observe(d);
     }
-    computeExp();
   }
 
   // ---- editor ----
@@ -1378,14 +1492,62 @@ function render({ model, el }) {
   function setFrame(t) {
     frame = Math.max(0, Math.min(NT - 1, +t || 0));
     $(".sd-frame").value = frame;
-    $(".sd-frlbl").textContent = frame + " / " + NT;
+    $(".sd-frnum").value = frame;
   }
-  let frameTimer = null;
-  function requestFrame() {
-    clearTimeout(frameTimer);
-    hideStatus();
-    frameTimer = setTimeout(() => showStatus("Loading pos " + String(currentPos).padStart(3, "0") + "…", false), 150);
-    model.send({ type: "frame", pos: currentPos, t: frame });
+  // step the shown frame: a number of frames, or "first"/"last"
+  function goFrame(step) {
+    const t = step === "first" ? 0 : step === "last" ? NT - 1 : frame + (+step || 0);
+    const next = Math.max(0, Math.min(NT - 1, t));
+    if (next === frame) { setFrame(next); return; }
+    setFrame(next); requestFrame(); renderEditor();
+  }
+  // ---- frame loading: one request in flight, latest wins, small cache ----
+  // Every slider step used to send its own request and every reply was shown
+  // in turn, so a drag replayed all intermediate frames through the kernel.
+  // Now: a short debounce for the slider, at most one request on the wire,
+  // only the newest wanted frame queued behind it, and the last
+  // FRAME_CACHE_MAX frames kept so jumping back and forth needs no reload.
+  const FRAME_CACHE_MAX = 20, FRAME_DEBOUNCE_MS = 100;
+  const frameCache = new Map();   // "pos:t:channel" -> {url, stage, missing}, oldest first
+  let frameTimer = null, frameDebounce = null, frameInFlight = false, frameWanted = null;
+  const frameKey = (p, t, c) => p + ":" + t + ":" + (c === undefined ? channel : c);
+  function cachePut(key, entry) {
+    const old = frameCache.get(key);
+    if (old && old.url !== entry.url && old.url !== frameImg.src) URL.revokeObjectURL(old.url);
+    frameCache.delete(key); frameCache.set(key, entry);
+    for (const [k, e] of frameCache) {
+      if (frameCache.size <= FRAME_CACHE_MAX) break;
+      if (e.url === frameImg.src) continue;  // never revoke what is on screen
+      frameCache.delete(k); URL.revokeObjectURL(e.url);
+    }
+  }
+  function showFrame(pos, entry) {
+    frameImgPos = pos; frameImg.src = entry.url; showStage(entry.stage);
+    const miss = $(".sd-frmissing"); if (miss) miss.hidden = !entry.missing;
+  }
+  function showStage(st) {
+    const el = $(".sd-frstage"); if (!el) return;
+    const f = (v) => (v === null || v === undefined) ? null : (+v).toFixed(1);
+    el.textContent = st ? ("x " + f(st.x) + " · y " + f(st.y) + (f(st.z) !== null ? " · z " + f(st.z) : "") + " µm") : "";
+  }
+  function pumpFrame() {
+    if (frameInFlight || !frameWanted) return;
+    const { pos, t, c } = frameWanted; frameWanted = null;
+    const hit = frameCache.get(frameKey(pos, t, c));
+    if (hit) { cachePut(frameKey(pos, t, c), hit); if (pos === currentPos && t === frame && c === channel) showFrame(pos, hit); return pumpFrame(); }
+    frameInFlight = true;
+    clearTimeout(frameTimer); hideStatus();
+    frameTimer = setTimeout(() => showStatus("Loading " + posLabel(pos) + "…", false), 150);
+    model.send({ type: "frame", pos: pos, t: t, channel: c });
+  }
+  function requestFrame(debounce) {
+    clearTimeout(frameDebounce);
+    const go = () => {
+      const hit = frameCache.get(frameKey(currentPos, frame));
+      if (hit) { clearTimeout(frameTimer); hideStatus(); cachePut(frameKey(currentPos, frame), hit); showFrame(currentPos, hit); return; }
+      frameWanted = { pos: currentPos, t: frame, c: channel }; pumpFrame();
+    };
+    if (debounce) frameDebounce = setTimeout(go, FRAME_DEBOUNCE_MS); else go();
   }
   function renderEditor() {
     wrap.querySelectorAll(".roi:not(.preview)").forEach((n) => n.remove());
@@ -1409,11 +1571,64 @@ function render({ model, el }) {
         "pointerdown", (ev) => startDrag(ev, sel, "resize", eln, h.dataset.c)));
       wrap.appendChild(eln);
     });
-    $(".sd-epos").textContent = "pos " + String(currentPos).padStart(3, "0");
+    $(".sd-epos").textContent = posLabel(currentPos);
     renderSpec(); renderLabel();
   }
+  // ---- loupe (point fitting): magnified view around the pointer ----
+  // Sits in the side panel, in place of the crop preview (irrelevant while
+  // picking), so it never covers the spot about to be clicked.
+  const LOUPE_PX = 280, LOUPE_ZOOMS = [2, 3, 4, 6, 8];
+  let loupeZoom = 4, loupePt = null;
+  function setLoupeZoom(z) {
+    loupeZoom = Math.max(LOUPE_ZOOMS[0], Math.min(LOUPE_ZOOMS[LOUPE_ZOOMS.length - 1], z));
+    drawLoupe();
+  }
+  function stepLoupeZoom(dir) {
+    const i = LOUPE_ZOOMS.indexOf(loupeZoom);
+    setLoupeZoom(LOUPE_ZOOMS[Math.max(0, Math.min(LOUPE_ZOOMS.length - 1, (i < 0 ? 2 : i) + dir))]);
+  }
+  function drawLoupe() {
+    const card = $(".sd-loupe-card");
+    if (!picking || !frameImg.complete || !frameImg.naturalWidth || frameImgPos !== currentPos) { card.hidden = true; return; }
+    card.hidden = false;
+    $(".sd-loupe-z").textContent = "×" + loupeZoom;
+    const cv = $(".sd-loupe"), ctx = cv.getContext("2d"), c = LOUPE_PX / 2;
+    ctx.imageSmoothingEnabled = false;
+    ctx.fillStyle = "#9aa0a4"; ctx.fillRect(0, 0, LOUPE_PX, LOUPE_PX);
+    if (!loupePt) {
+      ctx.fillStyle = "#333"; ctx.font = "12px sans-serif"; ctx.textAlign = "center";
+      ctx.fillText("move the pointer over the image", c, c); return;
+    }
+    const [ix, iy] = loupePt, half = c / loupeZoom;
+    // draw only the part of the source rectangle that lies inside the image,
+    // at the matching place in the loupe (drawImage does not clip for us everywhere)
+    const sx0 = Math.max(0, ix - half), sy0 = Math.max(0, iy - half);
+    const sx1 = Math.min(frameImg.naturalWidth, ix + half), sy1 = Math.min(frameImg.naturalHeight, iy + half);
+    if (sx1 > sx0 && sy1 > sy0)
+      ctx.drawImage(frameImg, sx0, sy0, sx1 - sx0, sy1 - sy0,
+        c + (sx0 - ix) * loupeZoom, c + (sy0 - iy) * loupeZoom, (sx1 - sx0) * loupeZoom, (sy1 - sy0) * loupeZoom);
+    // points already placed
+    ctx.strokeStyle = "#ff3b30"; ctx.lineWidth = 2;
+    points.forEach((p) => { ctx.beginPath();
+      ctx.arc(c + (p[0] - ix) * loupeZoom, c + (p[1] - iy) * loupeZoom, 6, 0, 2 * Math.PI); ctx.stroke(); });
+    // crosshair: the pixel a click would place
+    ctx.strokeStyle = "rgba(255,255,0,0.9)"; ctx.lineWidth = 1;
+    ctx.beginPath(); ctx.moveTo(c, 0); ctx.lineTo(c, c - 6); ctx.moveTo(c, c + 6); ctx.lineTo(c, LOUPE_PX);
+    ctx.moveTo(0, c); ctx.lineTo(c - 6, c); ctx.moveTo(c + 6, c); ctx.lineTo(LOUPE_PX, c); ctx.stroke();
+  }
+  wrap.addEventListener("pointermove", (ev) => {
+    if (!picking) return;
+    const r = wrap.getBoundingClientRect();
+    loupePt = [I(ev.clientX - r.left), I(ev.clientY - r.top)]; drawLoupe();
+  });
+  wrap.addEventListener("pointerleave", () => { if (picking) { loupePt = null; drawLoupe(); } });
+  $(".sd-loupe").addEventListener("wheel", (e) => {
+    e.preventDefault(); stepLoupeZoom(e.deltaY < 0 ? 1 : -1);
+  }, { passive: false });
+
   function renderSpec() {
     const box = $(".sd-spec");
+    drawLoupe();
     if (picking) { box.textContent = pickHint(); renderCropPreview(null); return; }
     const sel = selections.find((x) => x.id === activeId);
     if (!sel || sel.position !== currentPos) { box.textContent = "no ROI selected"; renderCropPreview(null); return; }
@@ -1493,7 +1708,7 @@ function render({ model, el }) {
       const collapsed = collapsedPos.has(p);
       const hd = document.createElement("div");
       hd.className = "sd-poshd";
-      hd.textContent = (collapsed ? "▸" : "▾") + " pos " + String(p).padStart(3, "0") +
+      hd.textContent = (collapsed ? "▸" : "▾") + " " + posLabel(p) +
         " (" + byPos[p].length + ")";
       hd.onclick = () => {
         if (collapsedPos.has(p)) collapsedPos.delete(p); else collapsedPos.add(p);
@@ -1635,7 +1850,7 @@ function render({ model, el }) {
   }
   function enterPick() { picking = true; points = []; fitting = false; pickError = null; activeId = null;
     wrap.classList.add("pick"); renderEditor(); drawPick(); $(".sd-point").classList.add("on"); }
-  function exitPick() { picking = false; points = []; fitting = false;
+  function exitPick() { picking = false; points = []; fitting = false; loupePt = null;
     wrap.classList.remove("pick"); wrap.querySelectorAll(".ptmark").forEach((n) => n.remove());
     $(".sd-point").classList.remove("on"); }
   wrap.addEventListener("click", (ev) => {
@@ -1666,6 +1881,26 @@ function render({ model, el }) {
   }
 
   // ---- controls ----
+  // display channel: the frame cache is keyed per channel, so switching back
+  // is instant; the gallery thumbnails are re-read for the new channel
+  const chSel = $(".sd-ch");
+  for (let c = 0; c < NCH; c++) {
+    const o = document.createElement("option"); o.value = c; o.textContent = chLabel(c);
+    chSel.appendChild(o);
+  }
+  chSel.value = channel;
+  function setChannel(c) {
+    c = ((+c % NCH) + NCH) % NCH;
+    if (c === channel) return;
+    channel = c; chSel.value = c;
+    model.set("channel", c); model.save_changes();
+    thumbQueue.length = 0;
+    Object.keys(pending).forEach((k) => { if (k[0] === "t") delete pending[k]; });
+    hidePreview(); buildGallery();
+    requestFrame();
+  }
+  chSel.addEventListener("change", (e) => setChannel(+e.target.value));
+  model.on("change:channel", () => setChannel(+model.get("channel") || 0));
   $(".sd-vs").addEventListener("input", (e) => {
     applyViewSize(+e.target.value); model.set("view_size", EH); model.save_changes();
   });
@@ -1695,7 +1930,14 @@ function render({ model, el }) {
   }
   document.addEventListener("fullscreenchange", onFsChange);
   $(".sd-frame").addEventListener("input", (e) => {
-    setFrame(e.target.value); requestFrame(); renderEditor(); });
+    setFrame(e.target.value); requestFrame(true); renderEditor(); });
+  root.querySelectorAll(".sd-frbtn").forEach((b) => { b.onclick = () => goFrame(b.dataset.step); });
+  // jump on Enter or when the field loses focus (change); an empty or
+  // out-of-range entry is clamped by setFrame
+  $(".sd-frnum").addEventListener("change", (e) => {
+    const t = Math.round(+e.target.value);
+    goFrame(Number.isFinite(t) ? t - frame : 0); });
+  $(".sd-frnum").addEventListener("keydown", (e) => { if (e.key === "Enter") e.target.blur(); });
   $(".sd-draw").onclick = () => { if (picking) exitPick(); addRoi(); };
   $(".sd-point").onclick = () => { picking ? exitPick() : enterPick(); if (!picking) renderEditor(); };
   $(".sd-del").onclick = () => { if (activeId) removeSel(activeId); };
@@ -1724,9 +1966,25 @@ function render({ model, el }) {
   root.addEventListener("pointerenter", () => { hovering = true; });
   root.addEventListener("pointerleave", () => { hovering = false; });
   function onKeyDown(ev) {
-    if (!hovering || picking) return;
+    if (!hovering) return;
+    if (picking) {
+      // while fitting points only the loupe zoom is bound (+ / -)
+      if (ev.key === "+" || ev.key === "=") { ev.preventDefault(); stepLoupeZoom(1); }
+      else if (ev.key === "-") { ev.preventDefault(); stepLoupeZoom(-1); }
+      return;
+    }
     const t = ev.target;
     if (t && (t.tagName === "INPUT" || t.tagName === "TEXTAREA" || t.isContentEditable)) return;
+    // frame stepping works without an active ROI
+    if ((ev.key === "ArrowLeft" || ev.key === "ArrowRight") && !ev.ctrlKey && !ev.metaKey && !ev.altKey) {
+      ev.preventDefault();
+      goFrame((ev.key === "ArrowLeft" ? -1 : 1) * (ev.shiftKey ? 10 : 1));
+      return;
+    }
+    if (ev.key.toLowerCase() === "c" && !ev.ctrlKey && !ev.metaKey && !ev.altKey && NCH > 1) {
+      ev.preventDefault(); setChannel(channel + (ev.shiftKey ? -1 : 1));
+      return;
+    }
     if (!activeId) return;
     if (ev.key === "Delete" || ev.key === "Backspace") {
       ev.preventDefault(); removeSel(activeId);
@@ -1751,7 +2009,7 @@ function render({ model, el }) {
       const pane = side === "l" ? main.children[0] : main.children[4];
       const sw = pane.getBoundingClientRect().width;
       const mv = (ev) => { const d = ev.clientX - sx;
-        if (side === "l") { main.style.setProperty("--lw", Math.max(140, Math.min(360, sw + d)) + "px"); computeExp(); }
+        if (side === "l") { main.style.setProperty("--lw", Math.max(140, Math.min(360, sw + d)) + "px"); }
         else main.style.setProperty("--rw", Math.max(180, Math.min(420, sw - d)) + "px"); };
       const up = () => { window.removeEventListener("pointermove", mv); window.removeEventListener("pointerup", up); };
       window.addEventListener("pointermove", mv); window.addEventListener("pointerup", up, { once: true });
@@ -2301,6 +2559,208 @@ export default { render };
 """
 
 
+# FluorescenceExplorer: every figure is built in Python (the same Plotly twins
+# as acia.analysis.fluorescence_interactive), so the numbers on screen are the
+# numbers of the paper figure. The browser only draws them and reports clicks
+# and toggles back through the synced traits; Python then rebuilds the figures.
+_FLUORESCENCE_EXPLORER_ESM = r"""
+// FluorescenceExplorer render() -- draws the four Plotly figures from the
+// fig_* traits; lineage clicks toggle `selected`; controls write `mode`,
+// `individual`, `kind` and `style_options`.
+function loadPlotly(code, version) {
+  // plotly.js is shipped inline (works offline / in Colab). Evaluate it with
+  // our own module object so a page-level AMD loader (classic Jupyter's
+  // require.js) cannot swallow it. Cached per version for the page.
+  const cache = (window.__aciaPlotly = window.__aciaPlotly || {});
+  if (cache[version]) return cache[version];
+  const module = { exports: {} };
+  new Function("module", "exports", "define", code)(module, module.exports, undefined);
+  const Plotly = module.exports.newPlot ? module.exports : window.Plotly;
+  if (!Plotly || !Plotly.newPlot) {
+    throw new Error("FluorescenceExplorer: the bundled plotly.js did not load");
+  }
+  cache[version] = Plotly;
+  return Plotly;
+}
+
+const FIGURES = [
+  ["lineage", "fig_lineage"],
+  ["traces", "fig_traces"],
+  ["classes", "fig_classes"],
+  ["distribution", "fig_distribution"],
+];
+const STYLE_SWITCHES = [
+  ["bar", "condition bar"], ["labels", "labels"], ["durations", "durations"],
+  ["boundaries", "boundaries"], ["tint", "tint"], ["events", "events"],
+  ["event_lines", "event lines"],
+];
+
+function render({ model, el }) {
+  el.innerHTML = "";
+  const Plotly = loadPlotly(model.get("plotly_js"), model.get("plotly_version"));
+
+  const wrap = document.createElement("div");
+  wrap.className = "acia-fl";
+  wrap.style.font = "12px -apple-system, system-ui, sans-serif";
+  wrap.style.color = "#33373d";
+  el.appendChild(wrap);
+
+  function node(tag, parent, text, css) {
+    const n = document.createElement(tag);
+    if (text !== undefined) n.textContent = text;
+    if (css) n.style.cssText = css;
+    if (parent) parent.appendChild(n);
+    return n;
+  }
+
+  // --- selection bar: mode, individual cells, chips ------------------------
+  const bar = node("div", wrap, undefined,
+    "display:flex;flex-wrap:wrap;gap:8px;align-items:center;margin:4px 0 6px");
+  const modeBox = node("span", bar, undefined, "display:inline-flex");
+  const modeButtons = {};
+  for (const m of ["ancestors", "descendants"]) {
+    const b = node("button", modeBox, m,
+      "font:inherit;padding:2px 8px;border:1px solid #c3c6cb;background:#fff;cursor:pointer");
+    b.dataset.mode = m;
+    b.onclick = () => { model.set("mode", m); model.save_changes(); };
+    modeButtons[m] = b;
+  }
+  const indLabel = node("label", bar, undefined, "display:inline-flex;gap:4px;align-items:center");
+  const individual = node("input", indLabel);
+  individual.type = "checkbox";
+  individual.dataset.role = "individual";
+  node("span", indLabel, "individual cells");
+  individual.onchange = () => { model.set("individual", individual.checked); model.save_changes(); };
+  const chips = node("span", bar, undefined, "display:inline-flex;flex-wrap:wrap;gap:4px");
+  const clear = node("button", bar, "clear",
+    "font:inherit;padding:2px 8px;border:1px solid #c3c6cb;background:#fff;cursor:pointer");
+  clear.dataset.role = "clear";
+  clear.onclick = () => { model.set("selected", []); model.save_changes(); };
+  const hint = node("span", bar, "click a cell in the lineage to select it", "color:#8a8f98");
+
+  // --- the four figures ----------------------------------------------------
+  const divs = {};
+  for (const [name] of FIGURES) {
+    if (name === "distribution") {
+      const row = node("div", wrap, undefined, "margin:6px 0 0");
+      node("span", row, "distribution: ");
+      const kind = node("select", row);
+      kind.dataset.role = "kind";
+      for (const k of ["violin", "box", "both"]) node("option", kind, k).value = k;
+      kind.onchange = () => { model.set("kind", kind.value); model.save_changes(); };
+      divs.kindSelect = kind;
+    }
+    divs[name] = node("div", wrap);
+    divs[name].dataset.view = name;
+  }
+  const config = { displaylogo: false, responsive: true };
+
+  function draw(name, trait) {
+    const fig = model.get(trait) || {};
+    Plotly.react(divs[name], fig.data || [], fig.layout || {}, config);
+  }
+
+  function toggle(id) {
+    const sel = (model.get("selected") || []).slice();
+    const i = sel.indexOf(id);
+    if (i >= 0) sel.splice(i, 1); else sel.push(id);
+    model.set("selected", sel);
+    model.save_changes();
+  }
+
+  // --- display options: a view onto PlotStyle / ConditionStyle -------------
+  const details = node("details", wrap, undefined, "margin:8px 0");
+  node("summary", details, "Display options", "cursor:pointer");
+  const panel = node("div", details, undefined,
+    "display:flex;flex-wrap:wrap;gap:10px;align-items:center;padding:6px 0");
+  const scaleLabel = node("label", panel, "fluorescence scale ");
+  const scale = node("select", scaleLabel);
+  scale.dataset.role = "fluorescence_cmap";
+  for (const c of model.get("cmap_choices") || []) node("option", scale, c).value = c;
+  const boxes = {};
+  for (const [key, text] of STYLE_SWITCHES) {
+    const l = node("label", panel, undefined, "display:inline-flex;gap:3px;align-items:center");
+    const b = node("input", l);
+    b.type = "checkbox";
+    b.dataset.role = key;
+    node("span", l, text);
+    boxes[key] = b;
+  }
+  function setOption(key, value) {
+    const opts = Object.assign({}, model.get("style_options") || {});
+    opts[key] = value;
+    model.set("style_options", opts);
+    model.save_changes();
+  }
+  scale.onchange = () => setOption("fluorescence_cmap", scale.value);
+  for (const [key, b] of Object.entries(boxes)) b.onchange = () => setOption(key, b.checked);
+  const clashes = node("div", wrap, undefined, "color:#b5472a");
+
+  // --- trait -> DOM --------------------------------------------------------
+  function syncControls() {
+    const mode = model.get("mode");
+    for (const [m, b] of Object.entries(modeButtons)) {
+      const on = m === mode;
+      b.style.background = on ? "#33373d" : "#fff";
+      b.style.color = on ? "#fff" : "#33373d";
+      b.setAttribute("aria-pressed", String(on));
+    }
+    individual.checked = !!model.get("individual");
+    divs.kindSelect.value = model.get("kind");
+    const opts = model.get("style_options") || {};
+    scale.value = opts.fluorescence_cmap;
+    for (const [key, b] of Object.entries(boxes)) b.checked = opts[key] !== false;
+  }
+  function syncChips() {
+    chips.innerHTML = "";
+    for (const c of model.get("chips") || []) {
+      const chip = node("button", chips, c.name + " · " + c.id + " ×",
+        "font:inherit;padding:1px 7px;border-radius:9px;border:2px solid;" +
+        "background:#fff;cursor:pointer");
+      chip.style.borderColor = c.color;  // a property, never parsed as CSS text
+      chip.dataset.cell = String(c.id);
+      chip.title = "remove cell " + c.id;
+      chip.onclick = () => toggle(c.id);
+    }
+    const any = (model.get("selected") || []).length > 0;
+    clear.style.display = any ? "" : "none";
+    hint.style.display = any ? "none" : "";
+  }
+  function syncClashes() {
+    clashes.innerHTML = "";
+    for (const msg of model.get("clashes") || []) node("div", clashes, "⚠ " + msg);
+  }
+
+  const handlers = [];
+  function listen(events, cb) { model.on(events, cb); handlers.push([events, cb]); }
+  for (const [name, trait] of FIGURES) {
+    draw(name, trait);
+    listen("change:" + trait, () => draw(name, trait));
+  }
+  listen("change:mode change:individual change:kind change:style_options", syncControls);
+  listen("change:chips change:selected", syncChips);
+  listen("change:clashes", syncClashes);
+  syncControls();
+  syncChips();
+  syncClashes();
+
+  divs.lineage.on("plotly_click", (ev) => {
+    const p = ev && ev.points && ev.points[0];
+    if (!p || p.customdata === undefined || p.customdata === null) return;
+    const id = Number(Array.isArray(p.customdata) ? p.customdata[0] : p.customdata);
+    if (Number.isFinite(id)) toggle(id);
+  });
+
+  return () => {
+    for (const [events, cb] of handlers) model.off(events, cb);
+    for (const [name] of FIGURES) Plotly.purge(divs[name]);
+    if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+  };
+}
+export default { render };
+"""
+
+
 if _HAS_ANYWIDGET:
 
     class ROICropper(anywidget.AnyWidget):  # type: ignore[no-redef]
@@ -2817,6 +3277,24 @@ if _HAS_ANYWIDGET:
                 "</p></div>"
             )
 
+    def _same_source(source_block: dict, seqfile) -> bool:
+        """Whether a manifest's ``source`` block describes ``seqfile``'s raw file.
+
+        Matched by file name and, when both are known, by size -- the path itself
+        may legitimately differ (a share mounted elsewhere, a moved folder).
+        """
+        path = str(getattr(seqfile, "path", "") or "")
+        recorded = str(source_block.get("path") or "")
+        if not recorded or not path:
+            return True
+        if os.path.basename(recorded) != os.path.basename(path):
+            return False
+        size = (source_block.get("fingerprint") or {}).get("size")
+        try:
+            return size is None or int(size) == os.path.getsize(path)
+        except OSError:
+            return True
+
     class SequenceDashboard(anywidget.AnyWidget):  # type: ignore[no-redef]
         """Curate positions + ROIs across a multi-position acquisition (anywidget).
 
@@ -2838,6 +3316,10 @@ if _HAS_ANYWIDGET:
         view_size = traitlets.Int(430).tag(sync=True)
         auto_save = traitlets.Bool(True).tag(sync=True)
         preview_frame = traitlets.Int(0).tag(sync=True)
+        #: display channel (0-based); the configured default is the ``channel``
+        #: constructor argument, switched in the UI with the channel picker / ``c``
+        channel = traitlets.Int(0).tag(sync=True)
+        channel_names = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
 
         _esm = _SEQUENCE_DASHBOARD_ESM
         _css = _SEQUENCE_DASHBOARD_CSS
@@ -2849,6 +3331,8 @@ if _HAS_ANYWIDGET:
             roi_mode: str = "single",
             save_dir=None,
             preview_frame: int | None = None,
+            channel: int | str = 0,
+            resume: bool = True,
             **kwargs,
         ) -> None:
             """Build the dashboard from a source (no pixel reads at construction).
@@ -2868,11 +3352,25 @@ if _HAS_ANYWIDGET:
                     Note this indexes the *source's* timepoints -- if a later
                     export step truncates the sequence, pick a frame inside
                     that range (see :attr:`~acia.selection.RoiSelection.anchor_frame`).
+                channel: The channel the dashboard opens on -- a 0-based index,
+                    or a channel name from the file (``"GFP"``; matched
+                    case-insensitively). Switch it in the UI with the channel
+                    picker or the ``c`` key; only the display changes, the
+                    export always writes every channel.
+                resume: If the save directory already holds a ``selection.json``
+                    of *this* file, continue from it (default) -- re-running the
+                    dashboard cell picks up where the curation left off. ``False``
+                    starts empty; the previous file is then kept as
+                    ``selection.json.bak`` on the first save.
                 **kwargs: Forwarded to ``anywidget.AnyWidget`` (e.g. ``auto_save``
                     to start with auto-save switched off).
 
             Raises:
                 traitlets.TraitError: If ``preview_frame`` is negative.
+                ValueError: If ``channel`` names no channel of the file, or if
+                    the save directory holds the ``selection.json`` of
+                    a *different* raw file -- auto-save would overwrite that
+                    curation, so choose another ``save_dir``.
             """
             from acia.segm.open import open_sequence
 
@@ -2896,6 +3394,8 @@ if _HAS_ANYWIDGET:
                 {"index": p.index, "name": p.name, "has_roi": False}
                 for p in source.positions
             ]
+            channel_names = [str(n) for n in (meta.channels or [])]
+            channel_index = _resolve_channel(channel, channel_names)
             super().__init__(
                 # `path`/`format` alongside the metadata so the header can show
                 # which file is open -- same identity fields `make_source_block`
@@ -2910,9 +3410,70 @@ if _HAS_ANYWIDGET:
                 selections=[],
                 roi_mode=roi_mode,
                 preview_frame=preview_frame,
+                channel=channel_index,
+                channel_names=channel_names,
                 **kwargs,
             )
             self.on_msg(self._on_custom_msg)
+
+            # Never let auto-save overwrite a curation this session did not load.
+            self._loaded_from: str | None = None
+            existing = self._existing_manifest()
+            if existing is not None and resume:
+                self._restore(existing)
+                self._loaded_from = self._selection_path()
+
+        def _selection_path(self) -> str:
+            directory = self._save_dir if self._save_dir is not None else os.getcwd()
+            return os.path.join(directory, "selection.json")
+
+        def _existing_manifest(self):
+            """The save dir's ``selection.json``, if any -- refused if foreign.
+
+            Raises:
+                ValueError: If it belongs to a different raw file.
+            """
+            from acia.selection import SelectionManifest
+
+            path = self._selection_path()
+            if not os.path.isfile(path):
+                return None
+            manifest = SelectionManifest.load(path)
+            if not _same_source(manifest.source, self._file):
+                raise ValueError(
+                    f"{path} holds the ROI selection of "
+                    f"{os.path.basename(manifest.source_path)!r}, but this dashboard "
+                    f"opened {os.path.basename(str(getattr(self._file, 'path', '')))!r}. "
+                    "Saving here would overwrite that curation -- pass another "
+                    "save_dir for this file."
+                )
+            return manifest
+
+        def _restore(self, manifest) -> None:
+            """Load a manifest's selections and ROI mode into the widget."""
+            num_positions = self.metadata.get("num_positions", 0)
+            next_ci: dict[int, int] = {}
+            restored = []
+            for i, sel in enumerate(manifest.selections):
+                if not 0 <= sel.position < num_positions:
+                    raise ValueError(
+                        f"selection position {sel.position} out of range "
+                        f"for source with {num_positions} positions"
+                    )
+                ci = next_ci.get(sel.position, 0)
+                next_ci[sel.position] = ci + 1
+                restored.append(
+                    {
+                        "id": i + 1,
+                        "position": sel.position,
+                        "label": sel.label,
+                        "ci": ci,
+                        "anchor_frame": sel.anchor_frame,
+                        "roi": sel.roi.to_dict(),
+                    }
+                )
+            self.roi_mode = manifest.roi_mode
+            self.selections = restored
 
         @traitlets.validate("preview_frame")
         def _validate_preview_frame(self, proposal):
@@ -2938,14 +3499,11 @@ if _HAS_ANYWIDGET:
             custom message (frame/thumb/fit/save) for this widget.
             """
             kind = content.get("type") if isinstance(content, dict) else None
-            # Diagnostic timing (temporary): a "fit" request appearing to hang
-            # has been reported repeatedly against real SMB data; these lines
-            # print to the kernel's terminal so it's visible whether a given
-            # message is received promptly and how long its handler took --
-            # the two things needed to tell "queued behind a slow read" apart
-            # from "stuck inside the handler itself".
+            # Diagnostic timing, at DEBUG level: tells "queued behind a slow
+            # (SMB) read" apart from "stuck inside the handler". Enable with
+            # logging.getLogger().setLevel(logging.DEBUG) when chasing a hang.
             t0 = time.time()
-            logging.warning(
+            logging.debug(
                 "SequenceDashboard: received %r at %.3f (content=%s)",
                 kind,
                 t0,
@@ -2961,31 +3519,52 @@ if _HAS_ANYWIDGET:
                     # inserted once, so letting the editor's scrubber drive them
                     # would fire a blocking read per row per scrub and leave the
                     # gallery showing a mix of timepoints.
+                    channel = int(content.get("channel", self.channel))
                     png = self._file.thumbnail_png(
                         pos,
                         downscale=int(content.get("downscale", 8)),
                         frame=self.preview_frame,
+                        channel=channel,
                     )
                 except Exception as exc:  # noqa: BLE001 - report to the frontend
                     self.send(
                         {"type": "error", "kind": kind, "pos": pos, "message": str(exc)}
                     )
                     return
-                self.send({"type": "thumb", "pos": pos}, buffers=[png])
-                logging.warning(
+                self.send(
+                    {"type": "thumb", "pos": pos, "channel": channel}, buffers=[png]
+                )
+                logging.debug(
                     "SequenceDashboard: thumb %d done in %.3fs", pos, time.time() - t0
                 )
             elif kind == "frame":
                 pos, t = int(content["pos"]), int(content.get("t", 0))
+                channel = int(content.get("channel", self.channel))
                 try:
-                    png = self._frame_png(pos, t)
+                    png, missing = self._frame_png(pos, t, channel)
                 except Exception as exc:  # noqa: BLE001 - report to the frontend
                     self.send(
-                        {"type": "error", "kind": kind, "pos": pos, "message": str(exc)}
+                        {
+                            "type": "error",
+                            "kind": kind,
+                            "pos": pos,
+                            "t": t,
+                            "message": str(exc),
+                        }
                     )
                     return
-                self.send({"type": "frame", "pos": pos, "t": t}, buffers=[png])
-                logging.warning(
+                self.send(
+                    {
+                        "type": "frame",
+                        "pos": pos,
+                        "t": t,
+                        "channel": channel,
+                        "missing": missing,
+                        "stage": self._frame_stage(pos, t),
+                    },
+                    buffers=[png],
+                )
+                logging.debug(
                     "SequenceDashboard: frame %d/%d done in %.3fs",
                     pos,
                     t,
@@ -3001,9 +3580,7 @@ if _HAS_ANYWIDGET:
                     self.send({"type": "error", "kind": "fit", "message": str(exc)})
                     return
                 self.send({"type": "fit", "roi": spec.to_dict()})
-                logging.warning(
-                    "SequenceDashboard: fit done in %.3fs", time.time() - t0
-                )
+                logging.debug("SequenceDashboard: fit done in %.3fs", time.time() - t0)
             elif kind == "save":
                 try:
                     path = self.save()
@@ -3011,18 +3588,63 @@ if _HAS_ANYWIDGET:
                     self.send({"type": "error", "kind": "save", "message": str(exc)})
                     return
                 self.send({"type": "saved", "path": path})
-                logging.warning(
-                    "SequenceDashboard: save done in %.3fs", time.time() - t0
-                )
+                logging.debug("SequenceDashboard: save done in %.3fs", time.time() - t0)
 
-        def _frame_png(self, pos: int, t: int) -> bytes:
-            """PNG bytes of one lazily-read frame (display channel, normalized)."""
-            raw = np.asarray(self._file.position(pos).get_frame(t).raw)
-            plane = raw[..., 0] if raw.ndim == 3 else raw
+        def _frame_stage(self, pos: int, t: int) -> dict | None:
+            """Where the stage was for this image: ``{x, y, z}`` in µm, if recorded.
+
+            Metadata only (no pixels); ``None`` for formats without stage
+            positions (e.g. a plain TIFF). ``z`` may be ``None``.
+            """
+            try:
+                source = self._file.position(pos)
+                getter = getattr(source, "stage_xyz", None)
+                if getter is not None:
+                    xyz = getter(t)
+                else:
+                    xy = getattr(source, "stage_xy", lambda _t: None)(t)
+                    xyz = None if xy is None else (xy[0], xy[1], None)
+            except Exception:  # noqa: BLE001 - metadata is best-effort
+                return None
+            if xyz is None:
+                return None
+            return {"x": xyz[0], "y": xyz[1], "z": xyz[2]}
+
+        def _frame_png(self, pos: int, t: int, channel: int = 0) -> tuple[bytes, bool]:
+            """PNG bytes of one lazily-read frame's ``channel`` (normalized).
+
+            Also returns whether that channel was *not* acquired at this frame
+            (a sparse fluorescence channel), which the editor flags -- the
+            frame then shows the reader's zero fill.
+
+            Raises:
+                ValueError: if ``channel`` is out of range for the frame.
+            """
+            from acia.base import channels_present
+
+            source = self._file.position(pos)
+            # a slip-corrected position may end a frame or two before the file
+            # does (see acia.segm.acquisition_fixes): show its last frame there,
+            # but let a genuinely out-of-range t fail as before
+            fixes = getattr(self._file, "acquisition_fixes", None)
+            if fixes and t < self._file.metadata.num_timepoints:
+                t = min(t, source.size_t - 1)
+            raw = np.asarray(source.get_frame(t).raw)
+            n_channels = raw.shape[-1] if raw.ndim == 3 else 1
+            if not 0 <= channel < n_channels:
+                raise ValueError(
+                    f"channel must be in [0, {n_channels}); got {channel}."
+                )
+            plane = raw[..., channel] if raw.ndim == 3 else raw
             rgb = np.repeat(normalize_to_uint8(plane)[:, :, np.newaxis], 3, axis=-1)
             buffer = io.BytesIO()
             Image.fromarray(rgb).save(buffer, format="PNG")
-            return buffer.getvalue()
+            try:
+                present = channels_present(source, t)
+                missing = not present[channel] if channel < len(present) else False
+            except Exception:  # noqa: BLE001 - the flag is best-effort
+                missing = False
+            return buffer.getvalue(), missing
 
         @property
         def manifest(self):
@@ -3076,7 +3698,25 @@ if _HAS_ANYWIDGET:
                 directory = (
                     self._save_dir if self._save_dir is not None else os.getcwd()
                 )
-            return save_selection(self.manifest, directory)
+            target = os.path.join(os.fspath(directory), "selection.json")
+            if os.path.isfile(target) and os.path.abspath(target) != os.path.abspath(
+                self._loaded_from or ""
+            ):
+                # A curation this session did not start from: keep one backup
+                # rather than silently replacing it (and refuse another file's).
+                from acia.selection import SelectionManifest
+
+                previous = SelectionManifest.load(target)
+                if not _same_source(previous.source, self._file):
+                    raise ValueError(
+                        f"{target} holds the ROI selection of "
+                        f"{os.path.basename(previous.source_path)!r}; refusing to "
+                        "overwrite it with another file's curation."
+                    )
+                shutil.copyfile(target, target + ".bak")
+            path = save_selection(self.manifest, directory)
+            self._loaded_from = path
+            return path
 
         @classmethod
         def resume(cls, manifest_or_path, source=None, **kwargs) -> SequenceDashboard:
@@ -3103,6 +3743,7 @@ if _HAS_ANYWIDGET:
                 ValueError: If a selection's position is out of range for
                     ``source``.
             """
+            from acia.segm.acquisition_fixes import manifest_fixes
             from acia.segm.open import open_sequence
             from acia.selection import SelectionManifest
 
@@ -3118,35 +3759,22 @@ if _HAS_ANYWIDGET:
                 )
 
             if source is None:
-                source = open_sequence(manifest.source_path)
+                # the anchor frames were drawn under the manifest's acquisition
+                # fixes, so reopen with the same slot order the export uses
+                source = open_sequence(
+                    manifest.source_path,
+                    acquisition_fixes=manifest_fixes(manifest.source),
+                )
             elif isinstance(source, (str, os.PathLike)):
                 source = open_sequence(source)
 
-            kwargs.setdefault("roi_mode", manifest.roi_mode)
-            dash = cls(source, **kwargs)
-
-            num_positions = dash.metadata.get("num_positions", 0)
-            next_ci: dict[int, int] = {}
-            restored = []
-            for i, sel in enumerate(manifest.selections):
-                if not 0 <= sel.position < num_positions:
-                    raise ValueError(
-                        f"selection position {sel.position} out of range "
-                        f"for source with {num_positions} positions"
-                    )
-                ci = next_ci.get(sel.position, 0)
-                next_ci[sel.position] = ci + 1
-                restored.append(
-                    {
-                        "id": i + 1,
-                        "position": sel.position,
-                        "label": sel.label,
-                        "ci": ci,
-                        "anchor_frame": sel.anchor_frame,
-                        "roi": sel.roi.to_dict(),
-                    }
-                )
-            dash.selections = restored
+            roi_mode = kwargs.pop("roi_mode", None)
+            dash = cls(source, resume=False, **kwargs)
+            dash._restore(manifest)
+            if roi_mode is not None:
+                dash.roi_mode = roi_mode
+            if not isinstance(manifest_or_path, SelectionManifest):
+                dash._loaded_from = dash._selection_path()
             return dash
 
         def _repr_html_(self) -> str:
@@ -3579,7 +4207,17 @@ if _HAS_ANYWIDGET:
             Reads (and releases) exactly one frame at a time -- never more than
             one position's frames in memory at once. A per-frame failure is
             caught and recorded in ``failed_frames``; it never aborts the rest
-            of the position. Sends a ``"progress"`` message (with best-effort
+            of the position. Each failure is recorded with its kind
+            (``failed_kinds``): a frame that could not be *read* (``"io"``, see
+            :func:`acia.io_retry.is_io_error`) is first retried with a freshly
+            opened reader (:func:`acia.io_retry.read_frame`); one that was read
+            but could not be fit is ``"registration"``.
+
+            I/O failures are never treated as done: when ``existing_record``
+            has any, everything from the earliest of them on is dropped and
+            estimated again -- under ``"reanchor"``/``"chained"`` a later frame
+            may have been measured against an earlier one, so nothing after a
+            gap can be trusted to be what this run would compute. Sends a ``"progress"`` message (with best-effort
             ``elapsed_seconds``/``eta_seconds``, see :func:`_estimate_eta`)
             after every frame, and invokes ``on_checkpoint`` with the
             record-so-far every :data:`CHECKPOINT_INTERVAL` newly-estimated
@@ -3617,25 +4255,46 @@ if _HAS_ANYWIDGET:
                 method_kwargs: Per-position constructor overrides for the
                     method, layered over the dashboard's own ``method_kwargs``.
             """
+            from acia.io_retry import IO, REGISTRATION, is_io_error, read_frame
             from acia.registration import ReanchoringReference
             from acia.registration_persistence import RegistrationRecord
 
             method = self._build_method(method_name, mask_rect, **(method_kwargs or {}))
             source = source if source is not None else self._file.position(pos)
             num_frames = source.size_t
-            reference = np.asarray(source.get_frame(0).raw)
+            reference = read_frame(source, 0)
             tracker = ReanchoringReference(
                 method, reference, reference_frame=0, mode=self._reference_mode
             )
 
-            transforms: dict[int, FrameTransform] = (
-                dict(existing_record.transforms) if existing_record else {}
-            )
-            failed: dict[int, str] = (
-                dict(existing_record.failed_frames) if existing_record else {}
-            )
+            transforms: dict[int, FrameTransform] = {}
+            failed: dict[int, str] = {}
+            kinds: dict[int, str] = {}
             if existing_record:
-                tracker.anchors_used.update(existing_record.reference_frames)
+                # Resume before the first frame that failed to read: it and
+                # everything after it is estimated again (see the docstring).
+                io_failed = existing_record.io_failed_frames
+                cut = io_failed[0] if io_failed else None
+
+                def keep(frame: int) -> bool:
+                    return cut is None or frame < cut
+
+                transforms = {
+                    f: tr for f, tr in existing_record.transforms.items() if keep(f)
+                }
+                failed = {
+                    f: why
+                    for f, why in existing_record.failed_frames.items()
+                    if keep(f)
+                }
+                kinds = {f: existing_record.failure_kind(f) for f in failed}
+                tracker.anchors_used.update(
+                    {
+                        f: anchor
+                        for f, anchor in existing_record.reference_frames.items()
+                        if keep(f)
+                    }
+                )
             start_frame = len(transforms) + len(failed)
 
             if transforms:
@@ -3645,7 +4304,7 @@ if _HAS_ANYWIDGET:
                 last_good = max(transforms)
                 tracker.seed(
                     last_good,
-                    np.asarray(source.get_frame(last_good).raw),
+                    read_frame(source, last_good),
                     transforms[last_good],
                 )
 
@@ -3659,10 +4318,17 @@ if _HAS_ANYWIDGET:
             since_checkpoint = 0
             for t in range(start_frame, num_frames):
                 try:
-                    frame = np.asarray(source.get_frame(t).raw)
-                    transforms[t] = tracker.estimate(t, frame)
+                    frame = read_frame(source, t)
                 except Exception as exc:  # noqa: BLE001 -- isolate per-frame failures
                     failed[t] = f"{type(exc).__name__}: {exc}"
+                    kinds[t] = IO if is_io_error(exc) else REGISTRATION
+                else:
+                    try:
+                        transforms[t] = tracker.estimate(t, frame)
+                    except Exception as exc:  # noqa: BLE001 -- isolate per-frame failures
+                        failed[t] = f"{type(exc).__name__}: {exc}"
+                        kinds[t] = REGISTRATION
+                    del frame
 
                 state["frames_done"] += 1
                 since_checkpoint += 1
@@ -3680,6 +4346,7 @@ if _HAS_ANYWIDGET:
                             failed_frames=dict(failed),
                             reference_mode=self._reference_mode,
                             reference_frames=dict(tracker.anchors_used),
+                            failed_kinds=dict(kinds),
                         )
                     )
                     since_checkpoint = 0
@@ -3715,6 +4382,7 @@ if _HAS_ANYWIDGET:
                 failed_frames=failed,
                 reference_mode=self._reference_mode,
                 reference_frames=dict(tracker.anchors_used),
+                failed_kinds=kinds,
             )
 
         def _mode_resumable(self, record: RegistrationRecord) -> bool:
@@ -3755,9 +4423,11 @@ if _HAS_ANYWIDGET:
             periodically within a position (every :data:`CHECKPOINT_INTERVAL`
             newly-estimated frames), so an interrupted run can be resumed. A
             position already fully complete (every frame accounted for in
-            ``transforms``/``failed_frames``) is skipped; a partial one
-            resumes from its first uncomputed frame instead of being
-            re-skipped or fully redone. A prior record recorded under a
+            ``transforms``/``failed_frames``, and none of those failures an
+            I/O failure) is skipped; a partial one resumes from its first
+            uncomputed frame -- or from its first frame that failed to *read*,
+            whichever is earlier -- instead of being re-skipped or fully
+            redone. A prior record recorded under a
             *different* ``method_name`` is never treated as resume/skip data
             for the currently-selected method -- the position is processed
             from scratch instead of silently merging frames across methods.
@@ -3772,7 +4442,10 @@ if _HAS_ANYWIDGET:
             Because a complete position is skipped and a partial one resumes by
             *count*, re-running over an existing ``registration_transforms.json``
             never re-estimates frames a previous run already recorded --
-            including ones it recorded as failures. Changing ``low_confidence``
+            including ones it recorded as ``"registration"`` failures (a fit
+            that failed fails again, slowly). ``"io"`` failures are the
+            exception: the frame was never looked at, so a re-run reads it
+            again (see :meth:`_register_position`). Changing ``low_confidence``
             (or any method setting) therefore does not retroactively fix an
             existing file: delete it, or the affected records, and register
             those positions again.
@@ -3897,7 +4570,9 @@ if _HAS_ANYWIDGET:
                                 existing_record.failed_frames
                             )
                             already_complete = (
-                                num_frames_i > 0 and already_done >= num_frames_i
+                                num_frames_i > 0
+                                and already_done >= num_frames_i
+                                and not existing_record.io_failed_frames
                             )
                         except Exception:  # noqa: BLE001 -- see comment above
                             already_complete = False
@@ -4014,6 +4689,250 @@ if _HAS_ANYWIDGET:
                 "notebook is run).</div>"
             )
 
+    class FluorescenceExplorer(anywidget.AnyWidget):  # type: ignore[no-redef]
+        """Click cells in a fluorescence lineage and compare them over time.
+
+        Shows four linked views: the lineage coloured by fluorescence, the
+        selected cells over time (from the founder to each cell, or the
+        descendants' median and band), the share of cells per fluorescence class,
+        and the fluorescence distribution per time bin. Clicking a cell in the
+        lineage toggles it in :attr:`selected`; the "Display options" panel edits
+        :attr:`style`.
+
+        The widget only helps *find* cells and tune a style. Both results are
+        plain Python values -- ``explorer.selected`` is a list of tracklet labels
+        and ``explorer.style`` a :class:`~acia.analysis.plot_style.PlotStyle` --
+        to pass to :func:`~acia.tracking.utils.prune_lineage` and the paper-figure
+        functions of :mod:`acia.analysis.fluorescence`.
+
+        Every figure is built in Python by the Plotly twins in
+        :mod:`acia.analysis.fluorescence_interactive`; the browser draws them and
+        reports clicks and toggles back. plotly.js is shipped with the widget, so
+        it works offline and in Colab.
+        """
+
+        fig_lineage = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        fig_traces = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        fig_classes = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        fig_distribution = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        # tracklet labels, in selection order; any sequence (a list, a numpy
+        # array) is validated into a plain list of known labels
+        selected = traitlets.Any([]).tag(sync=True)
+        mode = traitlets.Enum(["ancestors", "descendants"], "ancestors").tag(sync=True)
+        individual = traitlets.Bool(False).tag(sync=True)
+        kind = traitlets.Enum(["violin", "box", "both"], "violin").tag(sync=True)
+        # the "Display options" panel: fluorescence_cmap + ConditionStyle switches
+        style_options = traitlets.Dict().tag(sync=True)  # type: ignore[var-annotated]
+        cmap_choices = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
+        # one {id, name, color} per selected cell, in selection order
+        chips = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
+        clashes = traitlets.List().tag(sync=True)  # type: ignore[var-annotated]
+        plotly_js = traitlets.Unicode("").tag(sync=True)
+        plotly_version = traitlets.Unicode("").tag(sync=True)
+
+        _esm = _FLUORESCENCE_EXPLORER_ESM
+
+        _SWITCHES = (
+            "bar",
+            "labels",
+            "durations",
+            "boundaries",
+            "tint",
+            "events",
+            "event_lines",
+        )
+
+        def __init__(
+            self,
+            fl,
+            tracklet_graph,
+            *,
+            channel: str | None = None,
+            schedule=None,
+            style=None,
+            selected=None,
+            mode: str = "ancestors",
+            individual: bool = False,
+            bin=None,
+            classes: int = 5,
+            edges="width",
+            dist_bin=None,
+            kind: str = "violin",
+            min_n: int = 10,
+            time_unit: str = "h",
+            **kwargs,
+        ) -> None:
+            """Build the explorer from a fluorescence table and its lineage.
+
+            Args:
+                fl: Per-cell fluorescence from
+                    :func:`~acia.analysis.fluorescence.cell_fluorescence`.
+                tracklet_graph: The tracklet graph the table was measured on.
+                channel: Channel column to show (default: the first).
+                schedule: Conditions over time (anything
+                    :func:`~acia.analysis.schedule.as_schedule` accepts), or
+                    ``None`` for none.
+                style: Starting :class:`~acia.analysis.plot_style.PlotStyle`.
+                selected: Tracklet labels selected at start.
+                mode: ``"ancestors"`` or ``"descendants"`` for the trace panel.
+                individual: Draw every descendant's own line in descendants mode.
+                bin: Time bin of the class shares (multiple of the frame interval);
+                    ``None``: 15 min rounded up to the frame interval.
+                classes: Number of fluorescence classes.
+                edges: Class edges -- ``"width"``, ``"quantile"`` or explicit values.
+                dist_bin: Time bin of the distribution view; ``None``: 60 min
+                    rounded up to the frame interval.
+                kind: ``"violin"``, ``"box"`` or ``"both"``.
+                min_n: Distribution bins with fewer cells are left empty.
+                time_unit: Unit of the time axes.
+                **kwargs: Forwarded to ``anywidget.AnyWidget``.
+            """
+            import plotly
+            import plotly.offline
+
+            from acia.analysis.plot_style import FLUORESCENCE_SCALES, resolve_style
+            from acia.analysis.schedule import as_schedule
+
+            self._fl = fl
+            self._graph = tracklet_graph
+            self._channel = channel
+            self._schedule = as_schedule(schedule)
+            self._base_style = resolve_style(style)
+            self._time_unit = time_unit
+            self._class_args = {"bin": bin, "classes": classes, "edges": edges}
+            self._dist_args = {"bin": dist_bin, "min_n": min_n}
+
+            cmap = self._base_style.fluorescence_cmap
+            choices = list(FLUORESCENCE_SCALES)
+            if not isinstance(cmap, str) or cmap not in choices:
+                cmap, choices = "custom", ["custom", *choices]
+            options = {"fluorescence_cmap": cmap}
+            options.update(
+                {k: getattr(self._base_style.conditions, k) for k in self._SWITCHES}
+            )
+
+            super().__init__(
+                plotly_js=plotly.offline.get_plotlyjs(),
+                plotly_version=plotly.__version__,
+                cmap_choices=choices,
+                style_options=options,
+                mode=mode,
+                individual=individual,
+                kind=kind,
+                selected=self._valid([] if selected is None else selected),
+                **kwargs,
+            )
+            self._rebuild("all")
+            self.observe(lambda _: self._rebuild("selection"), names="selected")
+            self.observe(
+                lambda _: self._rebuild("traces"), names=["mode", "individual"]
+            )
+            self.observe(lambda _: self._rebuild("distribution"), names="kind")
+            self.observe(lambda _: self._rebuild("all"), names="style_options")
+
+        @property
+        def style(self):
+            """The :class:`~acia.analysis.plot_style.PlotStyle` the panel shows."""
+            from acia.analysis.plot_style import resolve_style
+
+            options = dict(self.style_options)
+            if options.get("fluorescence_cmap") == "custom":
+                options.pop("fluorescence_cmap")
+            return resolve_style(self._base_style, **options)
+
+        def _valid(self, cells) -> list:
+            """Known cells, once each, as plain Python values (numpy ints -> int)."""
+            out: list = []
+            for c in list(cells):
+                if hasattr(c, "item"):
+                    c = c.item()
+                if isinstance(c, float) and c.is_integer() and int(c) in self._graph:
+                    c = int(c)  # the browser sends JSON numbers
+                if c in self._graph and c not in out:
+                    out.append(c)
+            return out
+
+        @traitlets.validate("selected")
+        def _validate_selected(self, proposal):
+            return self._valid(proposal["value"])
+
+        def _rebuild(self, what: str) -> None:
+            import json
+            import warnings
+
+            from acia.analysis.fluorescence import _condition_colors
+            from acia.analysis.fluorescence_interactive import (
+                plot_class_shares_interactive,
+                plot_fluorescence_distribution_interactive,
+                plot_fluorescence_lineage_interactive,
+                plot_selected_traces_interactive,
+            )
+            from acia.analysis.plot_style import (
+                color_clashes,
+                selection_color,
+                selection_name,
+            )
+
+            style = self.style
+            common = {
+                "channel": self._channel,
+                "schedule": self._schedule,
+                "style": style,
+                "time_unit": self._time_unit,
+            }
+            figures = {}
+            # the clash check is shown in the panel instead of warning on every redraw
+            with warnings.catch_warnings():
+                warnings.simplefilter("ignore", UserWarning)
+                if what in ("all", "selection"):
+                    figures["fig_lineage"] = plot_fluorescence_lineage_interactive(
+                        self._fl, self._graph, highlight=self.selected, **common
+                    )
+                if what in ("all", "selection", "traces"):
+                    figures["fig_traces"] = plot_selected_traces_interactive(
+                        self._fl,
+                        self._graph,
+                        self.selected,
+                        mode=self.mode,
+                        individual=self.individual,
+                        **common,
+                    )
+                if what == "all":
+                    figures["fig_classes"] = plot_class_shares_interactive(
+                        self._fl, **self._class_args, **common
+                    )
+                if what in ("all", "distribution"):
+                    figures["fig_distribution"] = (
+                        plot_fluorescence_distribution_interactive(
+                            self._fl, kind=self.kind, **self._dist_args, **common
+                        )
+                    )
+            with self.hold_trait_notifications():
+                for trait, fig in figures.items():
+                    setattr(self, trait, json.loads(fig.to_json()))
+                self.chips = [
+                    {
+                        "id": c,
+                        "name": selection_name(slot),
+                        "color": selection_color(style, slot),
+                    }
+                    for slot, c in enumerate(self.selected)
+                ]
+                self.clashes = color_clashes(
+                    style,
+                    _condition_colors(self._schedule, style),
+                    n_selections=len(self.selected),
+                )
+
+        def _repr_html_(self) -> str:
+            """Static fallback for a non-executed/persisted notebook."""
+            return (
+                "<div style='font:12px sans-serif;color:#666;'>"
+                f"FluorescenceExplorer — {self._graph.number_of_nodes()} cells, "
+                f"selected {list(self.selected)} (interactive widget renders when "
+                "the notebook is run).</div>"
+            )
+
 else:
 
     def ROICropper(*args, **kwargs):  # type: ignore[no-redef]
@@ -4039,3 +4958,100 @@ else:
         raise ImportError(
             "RegistrationDashboard requires the optional dependency: pip install acia[widget]"
         )
+
+    def FluorescenceExplorer(*args, **kwargs):  # type: ignore[no-redef]
+        """Stub raised when the optional ``widget`` extra is not installed."""
+        raise ImportError(
+            "FluorescenceExplorer requires the optional dependency: pip install acia[widget]"
+        )
+
+
+def roi_export_viewer(
+    export_dir, *, fps: int = 10, max_size: int = 512, box_size: int | None = None
+):
+    """Review an ROI export: pick an exported ROI, watch it as a video.
+
+    Each ROI is rendered on demand to a small mp4 (:func:`acia.roi_export.
+    render_roi_preview`, well under a second for a typical ROI) and cached in
+    ``<export_dir>/.previews/`` -- re-selecting it, or re-running the cell,
+    replays it without rendering again (the cache is refreshed when the TIFF
+    is newer). The video is shown through an ipywidgets ``Video`` rather than
+    embedded, so the saved notebook stays small.
+
+    Args:
+        export_dir: the folder :func:`acia.roi_export.export_rois` wrote.
+        fps: playback speed of the previews.
+        max_size: longest side of the previews in pixels.
+        box_size: side of the square player box in pixels (default ``max_size``).
+            The box keeps this size for every ROI -- a preview is fitted into it
+            (``object-fit: contain``) -- so switching between ROIs of different
+            aspect ratios does not resize the panel.
+
+    Returns:
+        The ipywidgets panel (display it, or leave it as the cell's last line).
+    """
+    import ipywidgets as widgets
+
+    from acia.roi_export import export_entries, preview_path, render_roi_preview
+
+    folder = os.fspath(export_dir)
+    entries = export_entries(folder)
+    if not entries:
+        return widgets.HTML(f"<i>No exported ROIs found in {folder}</i>")
+
+    def label(e):
+        if "position" in e and "roi_nb" in e:
+            text = f"pos {int(e['position']):03d} · roi {int(e['roi_nb']):03d}"
+            return text + (f" · {e['label']}" if e.get("label") else "")
+        return e["file"]
+
+    box = int(box_size or max_size)
+    picker = widgets.Dropdown(
+        options=[(label(e), e["file"]) for e in entries],
+        description="ROI",
+        layout=widgets.Layout(width="420px"),
+    )
+    video = widgets.Video(
+        format="mp4",
+        autoplay=True,
+        loop=True,
+        controls=True,
+        layout=widgets.Layout(
+            width=f"{box}px",
+            height=f"{box}px",
+            max_width="100%",
+            object_fit="contain",
+        ),
+    )
+    caption = widgets.HTML()
+
+    def show(file):
+        tiff = os.path.join(folder, file)
+        target = preview_path(folder, file, fps=fps, max_size=max_size)
+        fresh = target.is_file() and target.stat().st_mtime >= os.path.getmtime(tiff)
+        caption.value = f"<i>{'loading' if fresh else 'rendering'} {file} …</i>"
+        try:
+            if fresh:
+                info_text = "cached preview"
+            else:
+                info = render_roi_preview(tiff, target, fps=fps, max_size=max_size)
+                info_text = (
+                    f"{info['frames']} frames · {info['width']}×{info['height']} px · "
+                    f"{info['channels']} channel(s)"
+                    + (
+                        f" · Δt {info['frame_interval']}"
+                        if info["frame_interval"]
+                        else ""
+                    )
+                    + f" · rendered in {info['seconds']:.1f} s"
+                )
+            video.value = target.read_bytes()
+            caption.value = f"<b>{file}</b> — {info_text} · {fps} fps"
+        except Exception as exc:  # noqa: BLE001 - show, don't break the panel
+            caption.value = (
+                f"<span style='color:#c00'>could not render {file}: {exc}</span>"
+            )
+
+    picker.observe(lambda change: show(change["new"]), names="value")
+    show(picker.value)
+    return widgets.VBox([picker, caption, video])
