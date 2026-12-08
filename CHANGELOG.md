@@ -14,6 +14,8 @@ as the work lands.
 
 ## [Unreleased]
 
+## [0.4.1] - 2026-12-08
+
 ### Added
 
 **Syncing an overlay with a filtered table, and CTC segmentation export:**
