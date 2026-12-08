@@ -130,6 +130,8 @@ DEFAULT_NAMING_TEMPLATE = "pos{position:03d}_roi{roi_nb:03d}.tiff"
 #: the export description written next to the TIFFs
 EXPORT_INFO_NAME = "roi_export.json"
 EXPORT_INFO_SCHEMA = "acia.roi_export/v2"
+#: where registration saves its per-frame results (see acia.registration_persistence)
+REGISTRATION_FILE = "registration_transforms.json"
 
 #: what ``export_rois(on_existing=...)`` accepts
 ON_EXISTING_POLICIES = ("skip", "overwrite", "error")
@@ -1315,17 +1317,38 @@ def _spec_for_registered(sel, record, shape):
 
     transform = record.transforms.get(anchor)
     if transform is None:
+        where = (
+            f"pos {record.position + 1} {sel.label!r}: no transform for anchor "
+            f"frame {anchor}, so the ROI cannot be placed on the corrected sequence."
+        )
+        reason = record.failed_frames.get(anchor)
+        if reason is None:
+            raise ValueError(f"{where} No registration result for that frame.")
+        if record.failure_kind(anchor) == "io":
+            raise ValueError(
+                f"{where} Reading that frame failed with an I/O error, even after "
+                f"retrying ({reason}). This is saved in {REGISTRATION_FILE} as an "
+                "I/O failure, and the next run retries it: check that the raw "
+                "file is reachable and run the export again."
+            )
         raise ValueError(
-            f"pos {record.position} {sel.label!r}: no transform for anchor frame "
-            f"{anchor}, so the ROI cannot be placed on the corrected sequence. "
-            "Registration failed on that frame "
-            f"({record.failed_frames.get(anchor, 'reason unknown')})."
+            f"{where} Registration failed on that frame ({reason}). This failure "
+            f"is saved in {REGISTRATION_FILE} and is not retried on a re-run: "
+            "draw the ROI on another frame, or delete this position's record from "
+            f"{REGISTRATION_FILE} to register it again."
         )
     return apply_correction_to_spec(sel.spec, transform, shape=shape), (
         f"anchor frame {anchor}: ROI moved by "
         f"({-transform.dx:+.1f}, {-transform.dy:+.1f}) px, "
         f"{-transform.theta:+.2f} deg onto the corrected view"
     )
+
+
+def _frame_list(frames, limit: int = 5) -> str:
+    """``"1, 2, 3, 4, 5 (+7 more)"``."""
+    shown = ", ".join(str(t) for t in frames[:limit])
+    more = f" (+{len(frames) - limit} more)" if len(frames) > limit else ""
+    return shown + more
 
 
 def _report_registration(position, record, threshold=None, say=tqdm.write) -> None:
@@ -1356,11 +1379,15 @@ def _report_registration(position, record, threshold=None, say=tqdm.write) -> No
                 f"{len(weak)} below {threshold} (kept; worst "
                 f"{weak[worst]:.3f} at frame {worst})"
             )
-    if record.failed_frames:
-        failed = sorted(record.failed_frames)
-        shown = ", ".join(str(t) for t in failed[:5])
-        more = f" (+{len(failed) - 5} more)" if len(failed) > 5 else ""
-        parts.append(f"{len(failed)} FAILED: {shown}{more}")
+    io_failed = record.io_failed_frames
+    fit_failed = sorted(set(record.failed_frames) - set(io_failed))
+    if fit_failed:
+        parts.append(f"{len(fit_failed)} FAILED: {_frame_list(fit_failed)}")
+    if io_failed:
+        parts.append(
+            f"{len(io_failed)} FAILED (I/O, will retry on next run): "
+            f"{_frame_list(io_failed)}"
+        )
     if reanchors:
         parts.append(f"re-anchored at {reanchors}")
     say(f"pos {position + 1}: " + "; ".join(parts))

@@ -424,9 +424,16 @@ class SequenceFile:
         position once (``export_rois``) would otherwise end up holding one open
         reader per position. Releasing a position once it is done keeps that at
         one; the source is rebuilt lazily on the next access.
+
+        With acquisition fixes a position's frames can come from a neighbouring
+        raw position's reader (see
+        :class:`~acia.segm.acquisition_fixes.CorrectedPositionSource`); those
+        borrowed readers are released too, so none of them -- a broken one
+        included -- outlives the position that used it.
         """
-        for cache in (self._corrected_cache, self._pos_cache):
-            src = cache.pop(index, None)
+        corrected = self._corrected_cache.pop(index, None)
+        raw_positions = {index} | set(getattr(corrected, "borrowed_positions", ()))
+        for src in (corrected, *(self._pos_cache.pop(p, None) for p in raw_positions)):
             close = getattr(src, "close", None)
             if callable(close):
                 with contextlib.suppress(Exception):

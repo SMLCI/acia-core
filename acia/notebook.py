@@ -4207,7 +4207,17 @@ if _HAS_ANYWIDGET:
             Reads (and releases) exactly one frame at a time -- never more than
             one position's frames in memory at once. A per-frame failure is
             caught and recorded in ``failed_frames``; it never aborts the rest
-            of the position. Sends a ``"progress"`` message (with best-effort
+            of the position. Each failure is recorded with its kind
+            (``failed_kinds``): a frame that could not be *read* (``"io"``, see
+            :func:`acia.io_retry.is_io_error`) is first retried with a freshly
+            opened reader (:func:`acia.io_retry.read_frame`); one that was read
+            but could not be fit is ``"registration"``.
+
+            I/O failures are never treated as done: when ``existing_record``
+            has any, everything from the earliest of them on is dropped and
+            estimated again -- under ``"reanchor"``/``"chained"`` a later frame
+            may have been measured against an earlier one, so nothing after a
+            gap can be trusted to be what this run would compute. Sends a ``"progress"`` message (with best-effort
             ``elapsed_seconds``/``eta_seconds``, see :func:`_estimate_eta`)
             after every frame, and invokes ``on_checkpoint`` with the
             record-so-far every :data:`CHECKPOINT_INTERVAL` newly-estimated
@@ -4245,25 +4255,46 @@ if _HAS_ANYWIDGET:
                 method_kwargs: Per-position constructor overrides for the
                     method, layered over the dashboard's own ``method_kwargs``.
             """
+            from acia.io_retry import IO, REGISTRATION, is_io_error, read_frame
             from acia.registration import ReanchoringReference
             from acia.registration_persistence import RegistrationRecord
 
             method = self._build_method(method_name, mask_rect, **(method_kwargs or {}))
             source = source if source is not None else self._file.position(pos)
             num_frames = source.size_t
-            reference = np.asarray(source.get_frame(0).raw)
+            reference = read_frame(source, 0)
             tracker = ReanchoringReference(
                 method, reference, reference_frame=0, mode=self._reference_mode
             )
 
-            transforms: dict[int, FrameTransform] = (
-                dict(existing_record.transforms) if existing_record else {}
-            )
-            failed: dict[int, str] = (
-                dict(existing_record.failed_frames) if existing_record else {}
-            )
+            transforms: dict[int, FrameTransform] = {}
+            failed: dict[int, str] = {}
+            kinds: dict[int, str] = {}
             if existing_record:
-                tracker.anchors_used.update(existing_record.reference_frames)
+                # Resume before the first frame that failed to read: it and
+                # everything after it is estimated again (see the docstring).
+                io_failed = existing_record.io_failed_frames
+                cut = io_failed[0] if io_failed else None
+
+                def keep(frame: int) -> bool:
+                    return cut is None or frame < cut
+
+                transforms = {
+                    f: tr for f, tr in existing_record.transforms.items() if keep(f)
+                }
+                failed = {
+                    f: why
+                    for f, why in existing_record.failed_frames.items()
+                    if keep(f)
+                }
+                kinds = {f: existing_record.failure_kind(f) for f in failed}
+                tracker.anchors_used.update(
+                    {
+                        f: anchor
+                        for f, anchor in existing_record.reference_frames.items()
+                        if keep(f)
+                    }
+                )
             start_frame = len(transforms) + len(failed)
 
             if transforms:
@@ -4273,7 +4304,7 @@ if _HAS_ANYWIDGET:
                 last_good = max(transforms)
                 tracker.seed(
                     last_good,
-                    np.asarray(source.get_frame(last_good).raw),
+                    read_frame(source, last_good),
                     transforms[last_good],
                 )
 
@@ -4287,10 +4318,17 @@ if _HAS_ANYWIDGET:
             since_checkpoint = 0
             for t in range(start_frame, num_frames):
                 try:
-                    frame = np.asarray(source.get_frame(t).raw)
-                    transforms[t] = tracker.estimate(t, frame)
+                    frame = read_frame(source, t)
                 except Exception as exc:  # noqa: BLE001 -- isolate per-frame failures
                     failed[t] = f"{type(exc).__name__}: {exc}"
+                    kinds[t] = IO if is_io_error(exc) else REGISTRATION
+                else:
+                    try:
+                        transforms[t] = tracker.estimate(t, frame)
+                    except Exception as exc:  # noqa: BLE001 -- isolate per-frame failures
+                        failed[t] = f"{type(exc).__name__}: {exc}"
+                        kinds[t] = REGISTRATION
+                    del frame
 
                 state["frames_done"] += 1
                 since_checkpoint += 1
@@ -4308,6 +4346,7 @@ if _HAS_ANYWIDGET:
                             failed_frames=dict(failed),
                             reference_mode=self._reference_mode,
                             reference_frames=dict(tracker.anchors_used),
+                            failed_kinds=dict(kinds),
                         )
                     )
                     since_checkpoint = 0
@@ -4343,6 +4382,7 @@ if _HAS_ANYWIDGET:
                 failed_frames=failed,
                 reference_mode=self._reference_mode,
                 reference_frames=dict(tracker.anchors_used),
+                failed_kinds=kinds,
             )
 
         def _mode_resumable(self, record: RegistrationRecord) -> bool:
@@ -4383,9 +4423,11 @@ if _HAS_ANYWIDGET:
             periodically within a position (every :data:`CHECKPOINT_INTERVAL`
             newly-estimated frames), so an interrupted run can be resumed. A
             position already fully complete (every frame accounted for in
-            ``transforms``/``failed_frames``) is skipped; a partial one
-            resumes from its first uncomputed frame instead of being
-            re-skipped or fully redone. A prior record recorded under a
+            ``transforms``/``failed_frames``, and none of those failures an
+            I/O failure) is skipped; a partial one resumes from its first
+            uncomputed frame -- or from its first frame that failed to *read*,
+            whichever is earlier -- instead of being re-skipped or fully
+            redone. A prior record recorded under a
             *different* ``method_name`` is never treated as resume/skip data
             for the currently-selected method -- the position is processed
             from scratch instead of silently merging frames across methods.
@@ -4400,7 +4442,10 @@ if _HAS_ANYWIDGET:
             Because a complete position is skipped and a partial one resumes by
             *count*, re-running over an existing ``registration_transforms.json``
             never re-estimates frames a previous run already recorded --
-            including ones it recorded as failures. Changing ``low_confidence``
+            including ones it recorded as ``"registration"`` failures (a fit
+            that failed fails again, slowly). ``"io"`` failures are the
+            exception: the frame was never looked at, so a re-run reads it
+            again (see :meth:`_register_position`). Changing ``low_confidence``
             (or any method setting) therefore does not retroactively fix an
             existing file: delete it, or the affected records, and register
             those positions again.
@@ -4525,7 +4570,9 @@ if _HAS_ANYWIDGET:
                                 existing_record.failed_frames
                             )
                             already_complete = (
-                                num_frames_i > 0 and already_done >= num_frames_i
+                                num_frames_i > 0
+                                and already_done >= num_frames_i
+                                and not existing_record.io_failed_frames
                             )
                         except Exception:  # noqa: BLE001 -- see comment above
                             already_complete = False

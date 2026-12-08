@@ -119,7 +119,7 @@ class TestRoundTrip(unittest.TestCase):
         )
         d = m.to_dict()
         json.dumps(d)  # JSON-safe
-        self.assertEqual(d["schema"], "acia.registration/v1")
+        self.assertEqual(d["schema"], "acia.registration/v2")
         m2 = RegistrationManifest.from_dict(d)
         self.assertEqual(len(m2.records), 2)
         self.assertEqual(m2.method, "GradientECC")

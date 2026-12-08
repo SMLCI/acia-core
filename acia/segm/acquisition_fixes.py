@@ -243,6 +243,10 @@ class CorrectedPositionSource(ImageSequenceSource):
         self.position = int(position)
         self.slot_map = slot_map
         self.path = seqfile.path
+        # raw positions other than this one whose readers were used to read a
+        # frame (a slip moves frames onto the next raw position); released along
+        # with this position by SequenceFile.release
+        self.borrowed_positions: set[int] = set()
         interval = seqfile._frame_interval
         if interval is not None and slot_map.has_stale(self.position):
             # a lost (stale) image leaves a gap: every later frame keeps the time
@@ -309,8 +313,19 @@ class CorrectedPositionSource(ImageSequenceSource):
             raise IndexError(f"frame {frame} out of range for size_t={self.size_t}")
         return slot
 
+    def _note_borrowed(self, p_raw: int) -> None:
+        if p_raw != self.position:
+            self.borrowed_positions.add(int(p_raw))
+
+    def reader_for_frame(self, frame: int):
+        """The raw position's reader (and raw frame) behind true ``frame``."""
+        t_raw, p_raw = self.raw_slot(frame)
+        self._note_borrowed(p_raw)
+        return self._file.raw_position(p_raw).reader_for_frame(t_raw)
+
     def get_frame(self, frame: int) -> BaseImage:
         t_raw, p_raw = self.raw_slot(frame)
+        self._note_borrowed(p_raw)
         image = self._file.raw_position(p_raw).get_frame(t_raw)
         return LocalImage(image.raw, frame=frame)
 
@@ -319,6 +334,7 @@ class CorrectedPositionSource(ImageSequenceSource):
         from acia.base import channels_present
 
         t_raw, p_raw = self.raw_slot(frame)
+        self._note_borrowed(p_raw)
         return channels_present(self._file.raw_position(p_raw), t_raw)
 
     def stage_xy(self, frame: int) -> tuple[float, float] | None:

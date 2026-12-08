@@ -593,6 +593,28 @@ warning-free under `-W`.
   to the slow path.
 
 ### Fixed
+- **A frame that could not be read is no longer a permanent registration failure.**
+  Registration (`RegistrationDashboard.batch_apply`, and so `export_rois`) used to record
+  an `OSError` while reading a frame (e.g. `EIO` from a network share that dropped) like a
+  failed fit, and resume counted it as done. The position was skipped on every later run,
+  and an ROI anchored on such a frame failed with "no transform for anchor frame" until its
+  record was deleted from `registration_transforms.json` by hand. Now:
+  - each failure is recorded with its kind (`failed_kinds`): `"io"` for `OSError` (incl.
+    `TimeoutError`/`ConnectionError`) or an error raised inside the nd2/tiff/CZI readers,
+    `"registration"` for everything else. The file schema is `acia.registration/v2`; v1
+    files still load, a saved reason starting with `OSError`/`IOError`/`TimeoutError`/
+    `ConnectionError` counts as `"io"`;
+  - an I/O error is retried within the run with a freshly opened reader for the raw slot
+    the frame comes from (after 1, 2 and 4 s; `acia.io_retry`);
+  - **I/O failures are retried on resume**: a position with any is never skipped, and it
+    resumes from its earliest I/O failure (frames after it are estimated again, since
+    under `reanchor`/`chained` they may depend on it). `"registration"` failures are kept
+    and not retried, as before;
+  - the per-position report says `N FAILED (I/O, will retry on next run)`, and the
+    anchor-frame error says whether a re-run retries it. It also numbers the position
+    1-based like every other line (it said `pos 13` for `pos 014`);
+  - with acquisition fixes, releasing a position after export also closes the
+    neighbouring raw positions' readers it borrowed frames from.
 - `update_summary` wrote a bare `NaN` (invalid JSON) for undefined values, e.g. the
   population doubling time of a run that did not grow. Non-finite numbers are now written
   as `null`.

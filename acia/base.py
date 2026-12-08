@@ -842,6 +842,23 @@ class ImageSequenceSource(Iterable[BaseImage], Sized):
     def get_frame(self, frame: int) -> BaseImage:
         raise NotImplementedError()
 
+    def reader_for_frame(self, frame: int) -> tuple[ImageSequenceSource, int]:
+        """``(source, frame)`` of the innermost source that actually reads ``frame``.
+
+        A view (crop, registration, RGB) reads frame ``i`` from its ``parent``'s
+        frame ``i``, so it hands the question down; a reader answers with itself.
+        Used to close and reopen exactly the reader behind a frame that failed to
+        read (:func:`acia.io_retry.reopen_reader`).
+        """
+        parent = getattr(self, "parent", None)
+        step = getattr(parent, "reader_for_frame", None)
+        if callable(step):
+            found: tuple[ImageSequenceSource, int] = step(frame)
+            return found
+        if parent is not None and callable(getattr(parent, "get_frame", None)):
+            return parent, frame
+        return self, frame
+
     def __iter__(self) -> Iterator[BaseImage]:
         for i in range(self.size_t):
             yield self.get_frame(i)
@@ -1763,6 +1780,10 @@ class SlicedSequenceSource(ImageSequenceSource, JupyterVisualizationMixin):
         self.t_indices = list(t_indices)
         self.spatial = spatial
         self._shape: tuple | None = None
+
+    def reader_for_frame(self, frame: int) -> tuple[ImageSequenceSource, int]:
+        """The parent's reader for the original frame index behind ``frame``."""
+        return super().reader_for_frame(self.t_indices[frame])
 
     def get_frame(self, frame: int) -> BaseImage:
         idx = self.t_indices[frame]

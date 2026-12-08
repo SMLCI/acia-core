@@ -20,9 +20,12 @@ import os
 import warnings
 from dataclasses import dataclass, field
 
+from acia.io_retry import FAILURE_KINDS, IO, kind_from_reason
 from acia.registration import FrameTransform
 
-SCHEMA = "acia.registration/v1"
+#: v2 adds ``failed_kinds`` to each record. v1 files still load: their failures
+#: are classified from the saved reason text (:func:`acia.io_retry.kind_from_reason`).
+SCHEMA = "acia.registration/v2"
 
 
 @dataclass
@@ -45,6 +48,11 @@ class RegistrationRecord:
             estimated against something other than :attr:`reference_frame`.
             Only the exceptions are stored; a purely fixed-reference run leaves
             this empty and serializes without the key at all.
+        failed_kinds: ``frame -> kind`` for the entries of :attr:`failed_frames`,
+            each ``"io"`` (the frame could not be read -- retried on the next
+            run) or ``"registration"`` (it was read but could not be fit -- kept,
+            not retried). A frame missing here is classified from its reason
+            text, which is how a record written before kinds existed is read.
     """
 
     position: int
@@ -55,6 +63,19 @@ class RegistrationRecord:
     notes: str = ""
     reference_mode: str = "fixed"
     reference_frames: dict[int, int] = field(default_factory=dict)
+    failed_kinds: dict[int, str] = field(default_factory=dict)
+
+    def failure_kind(self, frame: int) -> str:
+        """``"io"`` or ``"registration"`` for a frame in :attr:`failed_frames`."""
+        kind = self.failed_kinds.get(frame)
+        if kind in FAILURE_KINDS:
+            return kind
+        return kind_from_reason(self.failed_frames.get(frame, ""))
+
+    @property
+    def io_failed_frames(self) -> list[int]:
+        """Frames that failed to *read*, sorted: they are retried on the next run."""
+        return sorted(f for f in self.failed_frames if self.failure_kind(f) == IO)
 
     def to_dict(self) -> dict:
         data = {
@@ -70,6 +91,13 @@ class RegistrationRecord:
             },
             "notes": self.notes,
         }
+        if self.failed_kinds:
+            # registration always records a kind per failure; a record built
+            # without them (by hand, or loaded from v1) keeps classifying its
+            # failures from their reason text, so nothing is invented here
+            data["failed_kinds"] = {
+                str(frame): kind for frame, kind in self.failed_kinds.items()
+            }
         # Emit the newer keys only when they carry information, so a
         # fixed-reference run's JSON stays byte-identical to what earlier
         # versions of acia wrote (and still read).
@@ -101,6 +129,10 @@ class RegistrationRecord:
             reference_frames={
                 int(frame): int(anchor)
                 for frame, anchor in data.get("reference_frames", {}).items()
+            },
+            failed_kinds={
+                int(frame): str(kind)
+                for frame, kind in data.get("failed_kinds", {}).items()
             },
         )
 
